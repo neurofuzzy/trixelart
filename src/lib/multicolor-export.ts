@@ -8,6 +8,15 @@ import { traceUnionLoops } from "@/lib/cut-svg";
 import { FAB_CHORD_MM, signedArea, type Pt } from "@/lib/mesh-export";
 import { loadClipper, type PlotPoly } from "@/lib/clipper-offset";
 import { rotatePoint } from "@/lib/crop";
+import { SIDE } from "@/lib/grid-math";
+import { applyPreviewView, FIT_VIEW, type PreviewView } from "@/lib/preview-view";
+import {
+  packedSheetCuts,
+  packPieces,
+  placedRings,
+  type PackPiece,
+  type PackResult,
+} from "@/lib/multicolor-pack";
 
 // ---------------------------------------------------------------------------
 // The multicolor ("flat") cutting export: one tile per color, every tile
@@ -43,8 +52,30 @@ import { rotatePoint } from "@/lib/crop";
 // `computeMatOutline`.
 // ---------------------------------------------------------------------------
 
+/**
+ * How the colour sheets are laid out.
+ *
+ * - `"rotated"` — every sheet carries every polygon, so any piece comes out in
+ *   any colour, for colour-cycled copies. The paper size is the mat size.
+ * - `"packed"` — each colour's sheets carry only the pieces painted in that
+ *   colour, × `copies`, nested tight on their own paper (`sheetWidthMm` …).
+ *   The paper fields then describe **the mat**, which is what sets the
+ *   design's final size. See `multicolor-pack.ts`.
+ */
+export type MulticolorLayout = "rotated" | "packed";
+
 export interface MulticolorOptions {
-  /** Physical sheet width, mm. The design auto-fits *inside* this, minus margins. */
+  /** Absent means `"rotated"`, the original behaviour. */
+  layout?: MulticolorLayout;
+  /** Packed layout: how many finished pieces the sheets and mats make. */
+  copies?: number;
+  /** Packed layout: the colour paper the pieces are nested on, mm. Each
+   *  defaults to the mat's own value when absent. */
+  sheetWidthMm?: number;
+  sheetHeightMm?: number;
+  sheetMarginMm?: number;
+  /** Physical sheet width, mm. The design auto-fits *inside* this, minus
+   *  margins. In the packed layout this is the mat. */
   paperWidthMm: number;
   paperHeightMm: number;
   /** Margin on every side of the sheet, mm. */
@@ -547,38 +578,158 @@ export function buildMulticolorSVG(
   plan: MulticolorPlan,
   options: MulticolorOptions,
   gridRotation = 0,
-): string | null {
+): string[] | null {
   if (plan.sheets.length === 0) return null;
   const tileW = options.paperWidthMm;
   const tileH = options.paperHeightMm;
-  const gap = options.pageSpacingMm;
-  const { cols, rows } = layerCount(plan.sheets.length);
-  const { w, h } = totalSize(cols, rows, tileW, tileH, gap);
   const map = docMap(plan, gridRotation);
 
-  const parts: string[] = [];
-  plan.sheets.forEach((sheet, i) => {
-    const { ox, oy } = layoutCell(i, cols, tileW, tileH, gap);
+  return layoutCutFiles(plan.sheets.length, tileW, tileH, options.pageSpacingMm, (i, ox, oy) => {
+    const sheet = plan.sheets[i];
     const cx = ox + (tileW - plan.designWmm) / 2;
     const cy = oy + (tileH - plan.designHmm) / 2;
     // The mat frame + window first (this is the leftover, a colored mat), then
     // the pieces drawn on top, inside the window.
     const matD = frameWindowPath(plan, map, ox, oy, tileW, tileH, cx, cy);
     const piecesD = designPathFor(plan, map, ox, oy, tileW, tileH);
-    parts.push(
-      `  <g inkscape:groupmode="layer" inkscape:label="Sheet ${i + 1} — ${xmlEscape(sheet.hex)}" id="multicolor-${i + 1}">\n` +
+    return {
+      label: `Sheet ${i + 1} — ${xmlEscape(sheet.hex)}`,
+      id: `multicolor-${i + 1}`,
+      body:
         `    <path d="${matD}" fill="${sheet.hex}" fill-opacity="0.85" fill-rule="evenodd" stroke="#000000" stroke-width="0.1"/>\n` +
-        `    <path d="${piecesD}" fill="${sheet.hex}" fill-opacity="0.85" stroke="#000000" stroke-width="0.1"/>\n` +
-        `  </g>`,
-    );
+        `    <path d="${piecesD}" fill="${sheet.hex}" fill-opacity="0.85" stroke="#000000" stroke-width="0.1"/>`,
+    };
   });
+}
 
-  return (
-    `<svg xmlns="http://www.w3.org/2000/svg" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" ` +
-    `width="${rnd(w)}mm" height="${rnd(h)}mm" ` +
-    `viewBox="0 0 ${rnd(w)} ${rnd(h)}">\n` +
-    parts.join("\n") +
-    `\n</svg>\n`
+// ---------------------------------------------------------------------------
+// Splitting the cut files to the cutting machine's mat
+// ---------------------------------------------------------------------------
+
+/** The cutting machine's mat, mm: 8.5 × 12 in. A cut file larger than this
+ *  cannot be loaded in one go, so the tiles are split across files. */
+export const CUT_MAT_MM = { w: 215.9, h: 304.8 } as const;
+
+/** Slack on the mat comparison, mm, so a tile sized exactly to the mat (an
+ *  8.5 × 11 in letter sheet, say) is not split by float noise. */
+const MAT_EPS = 1e-6;
+
+interface TileSlot {
+  index: number;
+  ox: number;
+  oy: number;
+  /** Turned 90° to fit the mat. */
+  turned: boolean;
+}
+
+interface CutPage {
+  w: number;
+  h: number;
+  slots: TileSlot[];
+}
+
+export interface CutPagination {
+  pages: CutPage[];
+  /** A single tile is larger than the mat either way round — it still gets a
+   *  file of its own, but will not fit the machine. */
+  oversize: boolean;
+}
+
+const fitsMat = (w: number, h: number) => w <= CUT_MAT_MM.w + MAT_EPS && h <= CUT_MAT_MM.h + MAT_EPS;
+
+/**
+ * How `count` tiles of `tileW × tileH` go into cut files.
+ *
+ * **While the whole tiled layout fits the mat, it is one file, laid out exactly
+ * as it always was** (the square-ish `layerCount` grid) — so nothing that used
+ * to fit changes by a byte. Past that, every file is filled to the mat: as many
+ * columns and rows of tiles as the mat holds, gaps included, in reading order.
+ * A tile that only fits turned a quarter is turned; when both ways fit, the
+ * way that holds more tiles per file wins, upright on a tie.
+ */
+export function paginateCutTiles(
+  count: number,
+  tileW: number,
+  tileH: number,
+  gap: number,
+): CutPagination {
+  const { cols, rows } = layerCount(count);
+  const whole = totalSize(cols, rows, tileW, tileH, gap);
+  if (fitsMat(whole.w, whole.h)) {
+    const slots = Array.from({ length: count }, (_v, index) => {
+      const { ox, oy } = layoutCell(index, cols, tileW, tileH, gap);
+      return { index, ox, oy, turned: false };
+    });
+    return { pages: [{ w: whole.w, h: whole.h, slots }], oversize: false };
+  }
+
+  const perMat = (w: number, h: number) =>
+    fitsMat(w, h)
+      ? {
+          cols: Math.max(1, Math.floor((CUT_MAT_MM.w + gap + MAT_EPS) / (w + gap))),
+          rows: Math.max(1, Math.floor((CUT_MAT_MM.h + gap + MAT_EPS) / (h + gap))),
+        }
+      : null;
+  const upright = perMat(tileW, tileH);
+  const turned = perMat(tileH, tileW);
+  const useTurned =
+    turned !== null && (upright === null || turned.cols * turned.rows > upright.cols * upright.rows);
+  const grid = (useTurned ? turned : upright) ?? { cols: 1, rows: 1 };
+  const [w, h] = useTurned ? [tileH, tileW] : [tileW, tileH];
+  const per = grid.cols * grid.rows;
+
+  const pages: CutPage[] = [];
+  for (let start = 0; start < count; start += per) {
+    const n = Math.min(per, count - start);
+    const usedCols = Math.min(grid.cols, n);
+    const usedRows = Math.ceil(n / grid.cols);
+    const slots: TileSlot[] = [];
+    for (let k = 0; k < n; k++) {
+      const { ox, oy } = layoutCell(k, grid.cols, w, h, gap);
+      slots.push({ index: start + k, ox, oy, turned: useTurned });
+    }
+    pages.push({ ...totalSize(usedCols, usedRows, w, h, gap), slots });
+  }
+  return { pages, oversize: upright === null && turned === null };
+}
+
+interface TileMarkup {
+  /** Already XML-escaped. */
+  label: string;
+  id: string;
+  /** The layer's contents: indented lines, no trailing newline. */
+  body: string;
+}
+
+/**
+ * Lays the tiles out with `paginateCutTiles` and returns one SVG per file.
+ * `render` draws tile `i` with its top-left at `ox, oy`. A turned tile is
+ * drawn at the origin and placed by the layer's own transform, so no builder
+ * has to know about turning.
+ */
+function layoutCutFiles(
+  count: number,
+  tileW: number,
+  tileH: number,
+  gap: number,
+  render: (i: number, ox: number, oy: number) => TileMarkup,
+): string[] {
+  return paginateCutTiles(count, tileW, tileH, gap).pages.map((page) =>
+    svgDoc(
+      page.w,
+      page.h,
+      page.slots.map(({ index, ox, oy, turned }) => {
+        const t = turned ? render(index, 0, 0) : render(index, ox, oy);
+        // rotate(90) takes the tile's (x, y) to (−y, x); shifting by its own
+        // height puts the turned tile's top-left back at (ox, oy).
+        const transform = turned ? ` transform="translate(${rnd(ox + tileH)} ${rnd(oy)}) rotate(90)"` : "";
+        return (
+          `  <g inkscape:groupmode="layer" inkscape:label="${t.label}" id="${t.id}"${transform}>\n` +
+          `${t.body}\n` +
+          `  </g>`
+        );
+      }),
+    ),
   );
 }
 
@@ -597,6 +748,19 @@ function loopsPathAt(loops: Pt[][], ox: number, oy: number): string {
     .join(" ");
 }
 
+/** Mat colour of the packed layout: one black mat per copy. */
+export const PACKED_MAT_HEX = "#000000";
+
+/** The mats to cut: one per colour in the rotated layout (each colour's
+ *  leftover is its own mat), one black mat per copy in the packed layout. */
+export function matTiles(plan: MulticolorPlan, options: MulticolorOptions): MulticolorSheet[] {
+  if (options.layout === "packed") {
+    if (plan.sheets.length === 0) return [];
+    return Array.from({ length: packedCopies(options) }, () => ({ hex: PACKED_MAT_HEX }));
+  }
+  return plan.sheets;
+}
+
 /**
  * The mats file: one paper-sized tile per color — the design's outline cut out
  * of the sheet's own rectangle, exactly the mat every color sheet also carries
@@ -612,41 +776,35 @@ export function buildMulticolorMatsSVG(
   options: MulticolorOptions,
   gridRotation = 0,
   matLoops: Pt[][] | null = null,
-): string | null {
-  if (plan.sheets.length === 0) return null;
+): string[] | null {
+  const tiles = matTiles(plan, options);
+  if (tiles.length === 0) return null;
   const tileW = options.paperWidthMm;
   const tileH = options.paperHeightMm;
-  const gap = options.pageSpacingMm;
-  const { cols, rows } = layerCount(plan.sheets.length);
-  const { w, h } = totalSize(cols, rows, tileW, tileH, gap);
   const map = docMap(plan, gridRotation);
+  const outlined = matLoops !== null && matLoops.length > 0;
 
-  const parts: string[] = [];
-  plan.sheets.forEach((sheet, i) => {
-    const { ox, oy } = layoutCell(i, cols, tileW, tileH, gap);
-    const d =
-      matLoops && matLoops.length > 0
-        ? loopsPathAt(matLoops, ox, oy)
-        : (() => {
-            const cx = ox + (tileW - plan.designWmm) / 2;
-            const cy = oy + (tileH - plan.designHmm) / 2;
-            return frameWindowPath(plan, map, ox, oy, tileW, tileH, cx, cy);
-          })();
-    const fillRule = matLoops && matLoops.length > 0 ? "nonzero" : "evenodd";
-    parts.push(
-      `  <g inkscape:groupmode="layer" inkscape:label="Mat ${i + 1} — ${xmlEscape(sheet.hex)}" id="multicolor-mat-${i + 1}">\n` +
-        `    <path d="${d}" fill="${sheet.hex}" fill-rule="${fillRule}" stroke="#000000" stroke-width="0.1"/>\n` +
-        `  </g>`,
-    );
+  return layoutCutFiles(tiles.length, tileW, tileH, options.pageSpacingMm, (i, ox, oy) => {
+    const sheet = tiles[i];
+    const d = outlined
+      ? loopsPathAt(matLoops, ox, oy)
+      : frameWindowPath(
+          plan,
+          map,
+          ox,
+          oy,
+          tileW,
+          tileH,
+          ox + (tileW - plan.designWmm) / 2,
+          oy + (tileH - plan.designHmm) / 2,
+        );
+    const fillRule = outlined ? "nonzero" : "evenodd";
+    return {
+      label: `Mat ${i + 1} — ${xmlEscape(sheet.hex)}`,
+      id: `multicolor-mat-${i + 1}`,
+      body: `    <path d="${d}" fill="${sheet.hex}" fill-rule="${fillRule}" stroke="#000000" stroke-width="0.1"/>`,
+    };
   });
-
-  return (
-    `<svg xmlns="http://www.w3.org/2000/svg" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" ` +
-    `width="${rnd(w)}mm" height="${rnd(h)}mm" ` +
-    `viewBox="0 0 ${rnd(w)} ${rnd(h)}">\n` +
-    parts.join("\n") +
-    `\n</svg>\n`
-  );
 }
 
 // ---------------------------------------------------------------------------
@@ -670,17 +828,22 @@ export function renderMulticolorPreview(
   h: number,
   gridRotation = 0,
   matLoops: Pt[][] | null = null,
+  view: PreviewView = FIT_VIEW,
 ): void {
   canvas.width = w;
   canvas.height = h;
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
   ctx.clearRect(0, 0, w, h);
+  applyPreviewView(ctx, view);
+  // Lines are a size on screen, not on paper: thin them as the view zooms.
+  ctx.lineWidth = 1 / view.zoom;
 
   const tileW = options.paperWidthMm;
   const tileH = options.paperHeightMm;
   const gap = options.pageSpacingMm;
-  const { cols, rows } = layerCount(plan.sheets.length);
+  const tiles = mode === "mats" ? matTiles(plan, options) : plan.sheets;
+  const { cols, rows } = layerCount(tiles.length);
   const { w: totalW, h: totalH } = totalSize(cols, rows, tileW, tileH, gap);
 
   const pad = 8;
@@ -713,10 +876,18 @@ export function renderMulticolorPreview(
     ctx.closePath();
   };
 
-  plan.sheets.forEach((sheet, i) => {
+  tiles.forEach((sheet, i) => {
     const { ox, oy } = layoutCell(i, cols, tileW, tileH, gap);
     ctx.save();
     ctx.translate(sx(ox), sy(oy));
+
+    // A dark mat on the dark preview panel is indistinguishable from its own
+    // window, so the window gets something to show through: a light backdrop
+    // under the tile. Skipped for outer-edge mats, which cut no rectangle.
+    if (mode === "mats" && luminance(sheet.hex) < 0.2 && !(matLoops && options.matOutlineOuter)) {
+      ctx.fillStyle = "rgba(255,255,255,0.22)";
+      ctx.fillRect(0, 0, tileW * fit, tileH * fit);
+    }
 
     // Both modes draw the mat frame + window first — on the color sheets the
     // leftover cardstock between the border and the window is the colored mat —
@@ -734,14 +905,14 @@ export function renderMulticolorPreview(
       }
       ctx.fillStyle = sheet.hex;
       ctx.fill("nonzero");
-      ctx.strokeStyle = "rgba(0,0,0,0.35)";
+      ctx.strokeStyle = edgeOn(sheet.hex);
       ctx.stroke();
     } else {
       ctx.rect(0, 0, tileW * fit, tileH * fit);
       for (const loop of plan.outline) ringPath(loop);
       ctx.fillStyle = sheet.hex;
       ctx.fill("evenodd");
-      ctx.strokeStyle = "rgba(0,0,0,0.35)";
+      ctx.strokeStyle = edgeOn(sheet.hex);
       ctx.stroke();
     }
 
@@ -759,10 +930,377 @@ export function renderMulticolorPreview(
     // the design's own outline is the boundary.
     if (!(mode === "mats" && matLoops && options.matOutlineOuter)) {
       ctx.strokeStyle = "rgba(70,70,70,0.9)";
-      ctx.lineWidth = 1.5;
+      ctx.lineWidth = 1.5 / view.zoom;
       ctx.strokeRect(0, 0, tileW * fit, tileH * fit);
-      ctx.lineWidth = 1;
+      ctx.lineWidth = 1 / view.zoom;
     }
     ctx.restore();
+  });
+}
+/** A legible edge on a tile of this colour: dark on light paper, light on
+ *  dark — a black mat stroked in translucent black is invisible. */
+function edgeOn(hex: string): string {
+  return luminance(hex) < 0.2 ? "rgba(255,255,255,0.4)" : "rgba(0,0,0,0.35)";
+}
+
+function luminance(hex: string): number {
+  const m = /^#?([0-9a-f]{6})$/i.exec(hex);
+  if (!m) return 1;
+  const n = parseInt(m[1], 16);
+  return (0.2126 * ((n >> 16) & 255) + 0.7152 * ((n >> 8) & 255) + 0.0722 * (n & 255)) / 255;
+}
+
+// ---------------------------------------------------------------------------
+// The packed layout
+//
+// The paper fields describe the mat, which sets the design's scale exactly as
+// the paper does in the rotated layout — so `planMulticolor`, the mat window
+// and `computeMatOutline` all work unchanged. The colour paper is separate:
+// pieces are nested onto it at that same scale. See `multicolor-pack.ts` for
+// the nesting and the cut lines.
+// ---------------------------------------------------------------------------
+
+export const MAX_PACKED_COPIES = 50;
+
+export function packedCopies(options: MulticolorOptions): number {
+  const n = Math.floor(options.copies ?? 1);
+  return Math.min(MAX_PACKED_COPIES, Math.max(1, Number.isFinite(n) ? n : 1));
+}
+
+/** The colour paper the packed pieces nest on, mm, falling back to the mat. */
+export function packedSheetSize(options: MulticolorOptions): {
+  w: number;
+  h: number;
+  margin: number;
+} {
+  return {
+    w: options.sheetWidthMm ?? options.paperWidthMm,
+    h: options.sheetHeightMm ?? options.paperHeightMm,
+    margin: options.sheetMarginMm ?? options.marginMm,
+  };
+}
+
+/**
+ * Nests `pieces` × copies onto colour sheets at `scale` (the plan's mm per
+ * world unit — taken alone so a mat-only setting does not repack). Null when
+ * the sheet has no usable area or the run is cancelled.
+ */
+export async function packMulticolor(
+  scale: number,
+  pieces: PackPiece[],
+  options: MulticolorOptions,
+  cancelled?: () => boolean,
+): Promise<PackResult | null> {
+  const sheet = packedSheetSize(options);
+  if (!(scale > 0)) return null;
+  const usableW = (sheet.w - 2 * sheet.margin) / scale;
+  const usableH = (sheet.h - 2 * sheet.margin) / scale;
+  if (!(usableW > 0) || !(usableH > 0)) return null;
+  return packPieces(pieces, {
+    usableW,
+    usableH,
+    copies: packedCopies(options),
+    cancelled,
+  });
+}
+
+export interface PackedColorSummary {
+  hex: string;
+  pieces: number;
+  sheets: number;
+}
+
+/** Per-colour piece and sheet counts, in sheet order. */
+export function packedSummary(
+  pieces: PackPiece[],
+  pack: PackResult,
+  options: MulticolorOptions,
+): PackedColorSummary[] {
+  const copies = packedCopies(options);
+  const out = new Map<string, PackedColorSummary>();
+  for (const p of pieces) {
+    const e = out.get(p.hex) ?? { hex: p.hex, pieces: 0, sheets: 0 };
+    e.pieces += copies;
+    out.set(p.hex, e);
+  }
+  for (const s of pack.sheets) {
+    const e = out.get(s.hex);
+    if (e) e.sheets++;
+  }
+  return [...out.values()];
+}
+
+/** Sheet-local world → document mm, with the tile's origin at `ox, oy`. */
+function sheetMapper(plan: MulticolorPlan, options: MulticolorOptions, ox: number, oy: number) {
+  const { margin } = packedSheetSize(options);
+  return (p: Pt): [number, number] => [ox + margin + p.x * plan.scale, oy + margin + p.y * plan.scale];
+}
+
+function polyPath(loops: Pt[][], map: (p: Pt) => [number, number], close: boolean): string {
+  return loops
+    .map((loop) => {
+      let d = "";
+      loop.forEach((p, j) => {
+        const [x, y] = map(p);
+        d += `${j === 0 ? "M" : "L"}${rnd(x)} ${rnd(y)}`;
+      });
+      return close ? `${d} Z` : d;
+    })
+    .join(" ");
+}
+
+function svgDoc(w: number, h: number, body: string[]): string {
+  return (
+    `<svg xmlns="http://www.w3.org/2000/svg" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" ` +
+    `width="${rnd(w)}mm" height="${rnd(h)}mm" ` +
+    `viewBox="0 0 ${rnd(w)} ${rnd(h)}">\n` +
+    body.join("\n") +
+    `\n</svg>\n`
+  );
+}
+
+/**
+ * The packed colour sheets: one tile per sheet, holding nothing but its cut
+ * path — every stretch once, as open polylines, stroked in the sheet's colour.
+ *
+ * **No fills and no text.** Cutting software that cuts every shape's outline
+ * (Cricut does) would cut a filled piece's boundary a second time on top of
+ * the deduplicated path, and would try to cut a label. Identification lives in
+ * the map file instead; the stroke colour is what lets a machine that groups
+ * by colour put each sheet on its own mat.
+ */
+export function buildPackedSheetsSVG(
+  plan: MulticolorPlan,
+  pieces: PackPiece[],
+  pack: PackResult,
+  options: MulticolorOptions,
+): string[] | null {
+  if (pack.sheets.length === 0) return null;
+  const { w: tileW, h: tileH } = packedSheetSize(options);
+  return layoutCutFiles(pack.sheets.length, tileW, tileH, options.pageSpacingMm, (i, ox, oy) => {
+    const sheet = pack.sheets[i];
+    const d = polyPath(packedSheetCuts(pieces, sheet), sheetMapper(plan, options, ox, oy), false);
+    return {
+      label: `Sheet ${i + 1} — ${xmlEscape(sheet.hex)}`,
+      id: `packed-${i + 1}`,
+      body: `    <path d="${d}" fill="none" stroke="${sheet.hex}" stroke-width="0.25" stroke-linecap="round" stroke-linejoin="round"/>`,
+    };
+  });
+}
+
+/** Label size for a piece number, mm: a little under half a cell, capped so
+ *  large cells do not get billboard numbers. */
+function labelMm(plan: MulticolorPlan): number {
+  return Math.min(6, SIDE * plan.scale * 0.42);
+}
+
+function textOn(hex: string): string {
+  return luminance(hex) < 0.5 ? "#ffffff" : "#000000";
+}
+
+/** One piece's fill and number. `map` takes artwork- or sheet-space points to
+ *  document mm. */
+function pieceMarkup(
+  piece: PackPiece,
+  rings: Pt[][],
+  label: Pt,
+  map: (p: Pt) => [number, number],
+  fontMm: number,
+): string {
+  const [lx, ly] = map(label);
+  return (
+    `    <path d="${polyPath(rings, map, true)}" fill="${piece.hex}" stroke="#000000" stroke-width="0.1"/>\n` +
+    `    <text x="${rnd(lx)}" y="${rnd(ly)}" font-family="sans-serif" font-size="${rnd(fontMm)}" text-anchor="middle" dominant-baseline="central" fill="${textOn(piece.hex)}">${piece.id}</text>`
+  );
+}
+
+/**
+ * The map file — for looking at, not cutting. An assembly map first: the
+ * artwork at its finished size on the mat, every piece filled and numbered.
+ * Then every packed sheet, laid out as in the sheets file, with the same
+ * numbers on the same pieces. A number names one shape in the artwork, so
+ * every copy of it carries the same number.
+ */
+export function buildPackedMapSVG(
+  plan: MulticolorPlan,
+  pieces: PackPiece[],
+  pack: PackResult,
+  options: MulticolorOptions,
+  gridRotation = 0,
+): string | null {
+  if (pieces.length === 0) return null;
+  const matW = options.paperWidthMm;
+  const matH = options.paperHeightMm;
+  const { w: tileW, h: tileH } = packedSheetSize(options);
+  const gap = options.pageSpacingMm;
+  const { cols, rows } = layerCount(Math.max(1, pack.sheets.length));
+  const grid = totalSize(cols, rows, tileW, tileH, gap);
+  const gridTop = matH + gap * 2;
+  const w = Math.max(matW, grid.w);
+  const h = pack.sheets.length > 0 ? gridTop + grid.h : matH;
+  const font = labelMm(plan);
+
+  const dm = docMap(plan, gridRotation);
+  const cx = (matW - plan.designWmm) / 2;
+  const cy = (matH - plan.designHmm) / 2;
+  const artMap = (p: Pt): [number, number] => {
+    const t = dm.turn(p);
+    return [(t.x - dm.minX) * dm.scale + cx, (t.y - dm.minY) * dm.scale + cy];
+  };
+
+  const parts: string[] = [];
+  parts.push(
+    `  <g inkscape:groupmode="layer" inkscape:label="Assembly map" id="packed-map-assembly">\n` +
+      `    <rect x="0" y="0" width="${rnd(matW)}" height="${rnd(matH)}" fill="none" stroke="#888888" stroke-width="0.3"/>\n` +
+      pieces.map((p) => pieceMarkup(p, p.rings, p.label, artMap, font)).join("\n") +
+      `\n  </g>`,
+  );
+  pack.sheets.forEach((sheet, i) => {
+    const { ox, oy } = layoutCell(i, cols, tileW, tileH, gap);
+    const map = sheetMapper(plan, options, ox, oy + gridTop);
+    const placed = placedRings(pieces, sheet);
+    parts.push(
+      `  <g inkscape:groupmode="layer" inkscape:label="Sheet ${i + 1} — ${xmlEscape(sheet.hex)}" id="packed-map-${i + 1}">\n` +
+        `    <rect x="${rnd(ox)}" y="${rnd(oy + gridTop)}" width="${rnd(tileW)}" height="${rnd(tileH)}" fill="none" stroke="#888888" stroke-width="0.3"/>\n` +
+        placed.map((pr) => pieceMarkup(pieces[pr.piece], pr.rings, pr.label, map, font)).join("\n") +
+        `\n  </g>`,
+    );
+  });
+  return svgDoc(w, h, parts);
+}
+
+export type PackedPreviewMode = "sheets" | "assembly";
+
+/** Cut paths per packed sheet, kept while the sheet and its pieces live. The
+ *  preview redraws on every zoom and pan step, and deduplicating a sheet's
+ *  lines is the only expensive part of drawing it. */
+const sheetCutsCache = new WeakMap<object, { pieces: PackPiece[]; cuts: Pt[][] }>();
+
+function cachedSheetCuts(pieces: PackPiece[], sheet: PackResult["sheets"][number]): Pt[][] {
+  const hit = sheetCutsCache.get(sheet);
+  if (hit && hit.pieces === pieces) return hit.cuts;
+  const cuts = packedSheetCuts(pieces, sheet);
+  sheetCutsCache.set(sheet, { pieces, cuts });
+  return cuts;
+}
+
+/**
+ * Draws the packed sheets (each piece filled, the deduplicated cut path over
+ * it, numbers where they are big enough to read) or the numbered assembly map.
+ * The mats preview is `renderMulticolorPreview`'s, which already tiles one
+ * black mat per copy in this layout.
+ */
+export function renderPackedPreview(
+  canvas: HTMLCanvasElement,
+  plan: MulticolorPlan,
+  pieces: PackPiece[],
+  pack: PackResult | null,
+  mode: PackedPreviewMode,
+  options: MulticolorOptions,
+  w: number,
+  h: number,
+  gridRotation = 0,
+  view: PreviewView = FIT_VIEW,
+): void {
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  ctx.clearRect(0, 0, w, h);
+  applyPreviewView(ctx, view);
+  ctx.lineWidth = 1 / view.zoom;
+
+  const draw = (loops: Pt[][], map: (p: Pt) => [number, number], close: boolean) => {
+    ctx.beginPath();
+    for (const loop of loops) {
+      loop.forEach((p, j) => {
+        const [x, y] = map(p);
+        if (j === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      if (close) ctx.closePath();
+    }
+  };
+  const labelPx = (fit: number) => labelMm(plan) * fit;
+  // `px` is the label in fitted canvas pixels; on screen it is `px · zoom`,
+  // so zooming in is what brings the small pieces' numbers out.
+  const number = (piece: PackPiece, at: [number, number], px: number) => {
+    if (px * view.zoom < 6) return;
+    ctx.font = `${Math.min(px, 28 / view.zoom)}px sans-serif`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillStyle = textOn(piece.hex);
+    ctx.fillText(String(piece.id), at[0], at[1]);
+  };
+  const pad = 8;
+
+  if (mode === "assembly") {
+    const matW = options.paperWidthMm;
+    const matH = options.paperHeightMm;
+    const fit = Math.min((w - 2 * pad) / matW, (h - 2 * pad) / matH);
+    if (!(fit > 0)) return;
+    const ox = (w - matW * fit) / 2;
+    const oy = (h - matH * fit) / 2;
+    const dm = docMap(plan, gridRotation);
+    const cx = (matW - plan.designWmm) / 2;
+    const cy = (matH - plan.designHmm) / 2;
+    const map = (p: Pt): [number, number] => {
+      const t = dm.turn(p);
+      return [
+        ox + ((t.x - dm.minX) * dm.scale + cx) * fit,
+        oy + ((t.y - dm.minY) * dm.scale + cy) * fit,
+      ];
+    };
+    ctx.strokeStyle = "rgba(160,160,160,0.6)";
+    ctx.strokeRect(ox, oy, matW * fit, matH * fit);
+    for (const p of pieces) {
+      draw(p.rings, map, true);
+      ctx.fillStyle = p.hex;
+      ctx.fill();
+      ctx.strokeStyle = "rgba(0,0,0,0.5)";
+      ctx.stroke();
+    }
+    for (const p of pieces) number(p, map(p.label), labelPx(fit));
+    return;
+  }
+
+  if (!pack || pack.sheets.length === 0) return;
+  const { w: tileW, h: tileH, margin } = packedSheetSize(options);
+  const gap = options.pageSpacingMm;
+  const { cols, rows } = layerCount(pack.sheets.length);
+  const { w: totalW, h: totalH } = totalSize(cols, rows, tileW, tileH, gap);
+  const fit = Math.min((w - 2 * pad) / (totalW || 1), (h - 2 * pad) / (totalH || 1));
+  if (!(fit > 0)) return;
+  const ox0 = (w - totalW * fit) / 2;
+  const oy0 = (h - totalH * fit) / 2;
+
+  pack.sheets.forEach((sheet, i) => {
+    const { ox, oy } = layoutCell(i, cols, tileW, tileH, gap);
+    const tx = ox0 + ox * fit;
+    const ty = oy0 + oy * fit;
+    const map = (p: Pt): [number, number] => [
+      tx + (margin + p.x * plan.scale) * fit,
+      ty + (margin + p.y * plan.scale) * fit,
+    ];
+    // The paper, faintly in its own colour, so a sheet reads as card.
+    ctx.globalAlpha = 0.18;
+    ctx.fillStyle = sheet.hex;
+    ctx.fillRect(tx, ty, tileW * fit, tileH * fit);
+    ctx.globalAlpha = 1;
+    ctx.strokeStyle = "rgba(160,160,160,0.8)";
+    ctx.lineWidth = 1.5 / view.zoom;
+    ctx.strokeRect(tx, ty, tileW * fit, tileH * fit);
+    ctx.lineWidth = 1 / view.zoom;
+
+    const placed = placedRings(pieces, sheet);
+    for (const pr of placed) {
+      draw(pr.rings, map, true);
+      ctx.fillStyle = sheet.hex;
+      ctx.fill();
+    }
+    draw(cachedSheetCuts(pieces, sheet), map, false);
+    ctx.strokeStyle = edgeOn(sheet.hex);
+    ctx.stroke();
+    for (const pr of placed) number(pieces[pr.piece], map(pr.label), labelPx(fit));
   });
 }

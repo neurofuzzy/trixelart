@@ -3,6 +3,7 @@ import { rotatePoint } from "@/lib/crop";
 import { layerKind, type Layer } from "@/hooks/use-history";
 import { hexWedgeIndex, triToHex } from "@/lib/hex-flower";
 import { oklabLightness } from "@/lib/tri-pattern";
+import { applyPreviewView, FIT_VIEW, type PreviewView } from "@/lib/preview-view";
 import { decodeColor, resolveColor } from "@/lib/constants";
 import {
   DIR_BIT,
@@ -10,6 +11,7 @@ import {
   MIN_DENSITY,
   arcSegmentsInTri,
   clipSegmentToTriangle,
+  decodeHatch,
   encodeHatch,
   groupHatchMarks,
   hatchLinesInBox,
@@ -33,6 +35,7 @@ import { layersRoundFraction } from "@/lib/hatch-render";
 import { loadClipper, type ClipperApi, type PlotPoly } from "@/lib/clipper-offset";
 import {
   boundaryStrokes,
+  colorBorderStrokes,
   closeRing,
   contourFill,
   regionPolys,
@@ -102,6 +105,8 @@ export type PageSizeId =
   | "a4"
   | "a3"
   | "a2"
+  | "4.5x6.5"
+  | "5x7"
   | "letter"
   | "legal"
   | "tabloid"
@@ -120,6 +125,8 @@ export const PAGE_SIZES: { id: PageSizeId; label: string; w: number; h: number }
     { id: "a4", label: "A4", w: 8.27, h: 11.69 },
     { id: "a3", label: "A3", w: 11.69, h: 16.54 },
     { id: "a2", label: "A2", w: 16.54, h: 23.39 },
+    { id: "4.5x6.5", label: "4.5 × 6.5", w: 4.5, h: 6.5 },
+    { id: "5x7", label: "5 × 7", w: 5, h: 7 },
     { id: "letter", label: "US Letter", w: 8.5, h: 11 },
     { id: "legal", label: "US Legal", w: 8.5, h: 14 },
     { id: "tabloid", label: "US Tabloid", w: 11, h: 17 },
@@ -178,6 +185,12 @@ export interface PlotterSettings {
    *  travel. Unlike `orderForTravel` this **does** change what is drawn: a
    *  connector is a stroke. Hatch only; a contour ring is already one stroke. */
   linkHatchEnds: boolean;
+  /** Colour output: each hatch stroke is drawn in the palette colour of the
+   *  artwork it fills (the mark's own colour under `drawn`), and each colour
+   *  goes in its own layer so it can be plotted with its own pen. Outlines stay
+   *  in the pen's ink. Off, the hatch is one `hatch` layer in the ink colour,
+   *  exactly as before. */
+  colorHatch: boolean;
   /** Which sheet the plot is laid out on. */
   pageSize: PageSizeId;
   /** The `custom` sheet, portrait inches. */
@@ -210,9 +223,10 @@ export const DEFAULT_PLOTTER: PlotterSettings = {
   minDensity: MIN_DENSITY,
   maxDensity: 10,
   blankLightest: false,
-  strokeWidthMm: 0.3,
+  strokeWidthMm: 0.5,
   hatchInsetMm: 0,
   linkHatchEnds: false,
+  colorHatch: false,
   pageSize: "letter",
   customWidthIn: 8,
   customHeightIn: 10,
@@ -228,10 +242,30 @@ export interface PlotterStroke {
   pts: [number, number][];
 }
 
+/** One pen's worth of line work: every stroke drawn in one colour. */
+export interface PlotterHatchGroup {
+  color: string;
+  /** The hatch in this colour. */
+  strokes: PlotterStroke[];
+  /** Colour output only: the borders this colour draws — every seam where it
+   *  is the darker side, and its stretch of the artwork's outer edge. Empty in
+   *  mono, where the boundaries are `outlines` in the ink. */
+  borders: PlotterStroke[];
+}
+
 export interface PlotterPlot {
   /** Kept apart all the way to the file so each lands in its own Inkscape
-   *  layer and can be re-pen'd, reordered or plotted separately. */
+   *  layer and can be re-pen'd, reordered or plotted separately. Every hatch
+   *  stroke, in plot order — `hatchGroups` flattened. */
   hatch: PlotterStroke[];
+  /** The line work by pen colour, in plot order. A single hatch group in the
+   *  ink colour unless `colored`; with it, one group per palette colour,
+   *  lightest first — the order inks are normally laid down in — each holding
+   *  that colour's hatch and its borders. */
+  hatchGroups: PlotterHatchGroup[];
+  /** Colour output was on: each group is its own layer in the file, and
+   *  `outlines` is empty — the borders replace it. */
+  colored: boolean;
   outlines: PlotterStroke[];
   /** World units, pen down. */
   penDownLength: number;
@@ -327,16 +361,40 @@ export function plotterTones(
   if (!Number.isFinite(lo)) return out;
   const span = hi - lo;
 
-  for (const { hex, l } of seen.values()) {
+  // **The blank rung belongs to the lightest colour alone**, picked by its own
+  // brightness — not to whatever share of the range rounds down onto it. Spread
+  // across `[0, lo … hi]` it took a whole bin: with min = max the ladder is
+  // `[0, d]`, and every colour in the lighter half of the artwork went blank.
+  // So the blank is decided first, and everything else lands on the hatched
+  // rungs exactly where it would with the option off — turning it on changes
+  // the lightest colour and nothing else. "Lightest" is in ink terms: the
+  // colour that needs the least ink, which on black paper is the darkest one.
+  // A single-tone piece has no lightest-of-several to single out, so it keeps
+  // its hatch rather than plotting as bare outlines.
+  const hatched = ladder[0] === 0 ? ladder.slice(1) : ladder;
+  const blank = ladder[0] === 0 && span > 1e-6;
+  if (hatched.length === 0) return out;
+  const inkOf = (l: number) => {
     // 1 = the darkest thing in the artwork, 0 = the lightest. A single-tone
     // piece has no range to normalise against, so it falls back to absolute
     // lightness rather than dividing by zero and plotting one arbitrary density.
     const dark = span > 1e-6 ? (hi - l) / span : 1 - l;
     // Black pen on white paper: dark artwork needs more ink. White on black is
     // the exact reverse — the paper is already the darkest thing on the page.
-    const a = s.pen === "black-on-white" ? dark : 1 - dark;
-    const j = clamp(Math.round(a * (ladder.length - 1)), 0, ladder.length - 1);
-    out.set(hex, ladder[j]);
+    return s.pen === "black-on-white" ? dark : 1 - dark;
+  };
+  let leastInk = Infinity;
+  for (const { l } of seen.values()) leastInk = Math.min(leastInk, inkOf(l));
+
+  for (const { hex, l } of seen.values()) {
+    const a = inkOf(l);
+    // Ties included: two swatches equally light are the same tone on paper.
+    if (blank && a <= leastInk + 1e-9) {
+      out.set(hex, 0);
+      continue;
+    }
+    const j = clamp(Math.round(a * (hatched.length - 1)), 0, hatched.length - 1);
+    out.set(hex, hatched[j]);
   }
 
   return out;
@@ -849,7 +907,7 @@ function hatchBuckets(
   radius: number,
   gridDivisions: number,
   api: ClipperApi,
-): { buckets: HatchBucket[]; toneOf: ToneMap } {
+): { buckets: HatchBucket[]; toneOf: ToneMap; toneByRegion: Map<number, ToneMap> } {
   const regionOf = new Map<string, number>();
   regions.forEach((r, i) => regionOf.set(r.fill, i));
   const resolved = new Map<string, number | undefined>();
@@ -878,7 +936,17 @@ function hatchBuckets(
   );
 
   const toneOf: ToneMap = new Set();
-  for (const cell of cells) toneOf.add(toneKey(cell.tri, cell.density));
+  // The same, one colour at a time, for colour output: there a connector may
+  // only run over cells its own pen is hatching, so a neighbour of another
+  // colour at the same density must refuse it rather than admit it.
+  const toneByRegion = new Map<number, ToneMap>();
+  for (const cell of cells) {
+    const key = toneKey(cell.tri, cell.density);
+    toneOf.add(key);
+    let own = toneByRegion.get(cell.region);
+    if (!own) toneByRegion.set(cell.region, (own = new Set()));
+    own.add(key);
+  }
 
   /** Emitting cells bucketed by the line geometry they share. */
   const families = new Map<
@@ -952,7 +1020,7 @@ function hatchBuckets(
     }
     if (clipped.length > 0) out.push({ dir, density, region, segs: clipped });
   }
-  return { buckets: out, toneOf };
+  return { buckets: out, toneOf, toneByRegion };
 }
 
 /** A joined run as a two-point polyline, so both geometry paths hand the
@@ -1409,6 +1477,23 @@ function worldPerMm(
   return scale > 0 ? 1 / 25.4 / scale : 0;
 }
 
+/** A mark map split by colour, in first-seen order; a `null` colour drops
+ *  the mark. */
+function splitBy(
+  marks: Record<string, string>,
+  colorOf: (value: string, key: string) => string | null,
+): Map<string, Record<string, string>> {
+  const out = new Map<string, Record<string, string>>();
+  for (const key in marks) {
+    const color = colorOf(marks[key], key);
+    if (color === null) continue;
+    let subset = out.get(color);
+    if (!subset) out.set(color, (subset = {}));
+    subset[key] = marks[key];
+  }
+  return out;
+}
+
 /**
  * The plot: what the pen draws, in world units, with the page's origin at
  * (0, 0).
@@ -1440,12 +1525,31 @@ export async function buildPlotterPlot(
   let hatchPolys: PlotPoly[];
   let outlinePolys: PlotPoly[];
   let rawCount: number;
+  // Colour output only: the hatch split by the colour each stroke is drawn in.
+  // Split **before** joining and linking, never after — a joined run is free
+  // to cross a colour boundary wherever both sides share a tone and a
+  // direction, and a linked one is built to. Mono output never fills this and
+  // keeps its original path untouched.
+  const colored = s.colorHatch;
+  let hatchSets: Map<string, PlotPoly[]> | null = colored ? new Map() : null;
 
   if (s.fillStyle === "drawn") {
     // Nothing here is derived from tone, so there are no regions, no ladder and
     // no Clipper on the straight path — the fills are consulted only for the
     // outlines that make the shapes read under the drawn line work.
-    const { straight, arcs } = drawnHatchGeometry(mergeKind(layers, "hatch"));
+    const hatchMarks = mergeKind(layers, "hatch");
+    const { straight, arcs } = drawnHatchGeometry(hatchMarks);
+    if (colored) {
+      // An authored mark carries its own colour; that is the pen it plots in.
+      hatchSets = new Map();
+      for (const [color, subset] of splitBy(hatchMarks, (v) => {
+        const h = decodeHatch(v);
+        return h && decodeColor(h.color) ? resolveColor(h.color) : null;
+      })) {
+        const geo = drawnHatchGeometry(subset);
+        hatchSets.set(color, [...joinRuns(geo.straight).map(segPoly), ...geo.arcs]);
+      }
+    }
 
     if (radius > 0) {
       // Rounding is a fill effect and still applies to the outlines, which are
@@ -1486,6 +1590,14 @@ export async function buildPlotterPlot(
     // Masked by the joined outlines: a grid-aligned hatch line lies on the
     // lattice and an outline may already be drawing part of it.
     const joinedHatch = joinRuns(rawHatch, joinedOutline);
+    if (colored) {
+      hatchSets = new Map();
+      for (const [color, subset] of splitBy(marks, (_v, key) =>
+        decodeColor(fills[key] ?? "") ? resolveColor(fills[key]) : null,
+      )) {
+        hatchSets.set(color, joinRuns(rawSegments(subset), joinedOutline).map(segPoly));
+      }
+    }
 
     hatchPolys = joinedHatch.map(segPoly);
     outlinePolys = joinedOutline.map(segPoly);
@@ -1519,6 +1631,12 @@ export async function buildPlotterPlot(
         // down the same ink per unit area and the tone ladder carries over.
         for (const ring of contourFill(region.rings, H / density, api)) {
           hatchPolys.push(closeRing(ring));
+          if (colored) {
+            hatchSets ??= new Map();
+            const set = hatchSets.get(region.fill);
+            if (set) set.push(closeRing(ring));
+            else hatchSets.set(region.fill, [closeRing(ring)]);
+          }
         }
       });
       rawCount += hatchPolys.length;
@@ -1551,7 +1669,7 @@ export async function buildPlotterPlot(
           : regions;
 
       const marks = plotterMarks(layers, gridDivisions, s);
-      const { buckets, toneOf } = hatchBuckets(
+      const { buckets, toneOf, toneByRegion } = hatchBuckets(
         marks,
         fills,
         hatchRegions,
@@ -1565,6 +1683,24 @@ export async function buildPlotterPlot(
       hatchPolys = s.linkHatchEnds
         ? linkHatchRuns(buckets, toneOf)
         : joinRuns(buckets.flatMap((b) => b.segs)).map(segPoly);
+      if (colored) {
+        // A region is one resolved colour, so a bucket already knows its pen.
+        hatchSets = new Map();
+        const byRegion = new Map<number, HatchBucket[]>();
+        for (const b of buckets) {
+          const list = byRegion.get(b.region);
+          if (list) list.push(b);
+          else byRegion.set(b.region, [b]);
+        }
+        for (const [region, own] of byRegion) {
+          hatchSets.set(
+            regions[region].fill,
+            s.linkHatchEnds
+              ? linkHatchRuns(own, toneByRegion.get(region) ?? new Set())
+              : joinRuns(own.flatMap((b) => b.segs)).map(segPoly),
+          );
+        }
+      }
     }
   }
 
@@ -1583,14 +1719,42 @@ export async function buildPlotterPlot(
     return orderForTravel(out);
   };
 
-  const hatch = place(rotHatch);
-  const outlines = place(rotOutline);
+  // Colour output draws no outline layer. Every boundary is drawn instead in
+  // the darker of the two colours it separates — the colour the eye reads the
+  // edge in — and joined with that colour's other borders, on that colour's
+  // pen. Built from the same region rings the outlines are, rounding and all;
+  // the outline set itself is still what masks the hatch and sizes the page,
+  // and it covers exactly the same edges.
+  const borderSets = colored
+    ? colorBorderStrokes(regionPolys(fills, radius), (a, b) => {
+        const la = oklabLightness(a);
+        const lb = oklabLightness(b);
+        return la < lb || (la === lb && a < b) ? a : b;
+      })
+    : null;
+
+  // Lightest first: the order inks are normally laid down in, so a dark pen
+  // never drags through a light one still wet.
+  const hatchGroups: PlotterHatchGroup[] = colored
+    ? [...new Set([...(hatchSets?.keys() ?? []), ...(borderSets?.keys() ?? [])])]
+        .sort((a, b) => oklabLightness(b) - oklabLightness(a) || (a < b ? -1 : 1))
+        .map((color) => ({
+          color,
+          strokes: place(rotate(hatchSets?.get(color) ?? [], gridRotation)),
+          borders: place(rotate(borderSets?.get(color) ?? [], gridRotation)),
+        }))
+        .filter((g) => g.strokes.length > 0 || g.borders.length > 0)
+    : [{ color: ink, strokes: place(rotHatch), borders: [] }];
+  const hatch = hatchGroups.flatMap((g) => g.strokes);
+  const outlines = colored ? [] : place(rotOutline);
 
   let penDownLength = 0;
   let penUpLength = 0;
   let cx = 0;
   let cy = 0;
-  for (const st of [...hatch, ...outlines]) {
+  // In pen order: each colour's hatch then its borders, then the outlines.
+  const drawn = hatchGroups.flatMap((g) => [...g.strokes, ...g.borders]);
+  for (const st of [...drawn, ...outlines]) {
     penUpLength += dist(cx, cy, st.pts[0][0], st.pts[0][1]);
     for (let i = 1; i < st.pts.length; i++) {
       penDownLength += dist(
@@ -1607,6 +1771,8 @@ export async function buildPlotterPlot(
 
   return {
     hatch,
+    hatchGroups,
+    colored,
     outlines,
     penDownLength,
     penUpLength,
@@ -1620,7 +1786,12 @@ export async function buildPlotterPlot(
 
 /** Every pen-down run, in plot order. */
 export function allStrokes(plot: PlotterPlot): PlotterStroke[] {
-  return [...plot.hatch, ...plot.outlines];
+  return [...plot.hatchGroups.flatMap((g) => [...g.strokes, ...g.borders]), ...plot.outlines];
+}
+
+/** Colour output's border strokes, all colours. */
+export function borderStrokes(plot: PlotterPlot): PlotterStroke[] {
+  return plot.hatchGroups.flatMap((g) => g.borders);
 }
 
 /** The page, and where the artwork sits on it. All lengths in inches, except
@@ -1829,15 +2000,39 @@ export function plotterSVG(
     ` stroke-width="${fmtHi(layout.scale > 0 ? nib / layout.scale : nib)}"` +
     ` stroke-linecap="round"`;
 
-  const inked = (id: string, label: string, strokes: PlotterStroke[]) => {
+  const inked = (
+    id: string,
+    label: string,
+    strokes: PlotterStroke[],
+    attrs = penAttrs,
+  ) => {
     const body = pathsOf(strokes);
     if (!body) return "";
     return layer(
       id,
       label,
-      `    <g${place}${penAttrs}>\n${body}\n    </g>`,
+      `    <g${place}${attrs}>\n${body}\n    </g>`,
     );
   };
+
+  // Colour output: one layer per pen colour, stroked in that colour, holding
+  // everything that pen draws — its hatch, then its borders, as two labelled
+  // groups — so the plotter software can be sent one colour at a time.
+  const hatchLayers = plot.colored
+    ? plot.hatchGroups.map((g, i) => {
+        const attrs = penAttrs.replace(` stroke="${plot.ink}"`, ` stroke="${g.color}"`);
+        const group = (label: string, strokes: PlotterStroke[]) => {
+          const body = pathsOf(strokes);
+          return body
+            ? `    <g inkscape:label="${label}"${place}${attrs}>\n${body}\n    </g>`
+            : "";
+        };
+        const body = [group("Hatch", g.strokes), group("Borders", g.borders)]
+          .filter(Boolean)
+          .join("\n");
+        return layer(`color-${i + 1}`, `Color ${i + 1} — ${g.color}`, body);
+      })
+    : [inked("hatch", "Hatch", plot.hatch)];
 
   const parts = [
     layer(
@@ -1845,7 +2040,7 @@ export function plotterSVG(
       "Paper",
       `    <rect x="0" y="0" width="${pageW}" height="${pageH}" fill="${plot.paper}" stroke="none"/>`,
     ),
-    inked("hatch", "Hatch", plot.hatch),
+    ...hatchLayers,
     inked("outlines", "Outlines", plot.outlines),
   ].filter(Boolean);
 
@@ -1891,6 +2086,10 @@ export function normalizePlotterSettings(raw: unknown): PlotterSettings {
       typeof r.linkHatchEnds === "boolean"
         ? r.linkHatchEnds
         : DEFAULT_PLOTTER.linkHatchEnds,
+    colorHatch:
+      typeof r.colorHatch === "boolean"
+        ? r.colorHatch
+        : DEFAULT_PLOTTER.colorHatch,
     pageSize: PAGE_SIZES.some((p) => p.id === r.pageSize)
       ? (r.pageSize as PageSizeId)
       : DEFAULT_PLOTTER.pageSize,
@@ -1936,6 +2135,7 @@ export function renderPlotterPreview(
   pxW: number,
   pxH: number,
   strokeWidthMm: number = DEFAULT_PLOTTER.strokeWidthMm,
+  view: PreviewView = FIT_VIEW,
 ): void {
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
@@ -1944,6 +2144,9 @@ export function renderPlotterPreview(
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.clearRect(0, 0, pxW, pxH);
   if (layout.pageW <= 0 || layout.pageH <= 0) return;
+  // Zoom and pan ride under everything below; only what must stay a fixed
+  // size on screen divides by the zoom.
+  applyPreviewView(ctx, view);
 
   // Pixels per inch of page.
   const pad = 8;
@@ -1964,8 +2167,8 @@ export function renderPlotterPreview(
     ctx.save();
     ctx.strokeStyle = plot.ink;
     ctx.globalAlpha = 0.25;
-    ctx.setLineDash([4, 4]);
-    ctx.lineWidth = 1;
+    ctx.setLineDash([4 / view.zoom, 4 / view.zoom]);
+    ctx.lineWidth = 1 / view.zoom;
     ctx.strokeRect(
       layout.margin * ppi,
       layout.margin * ppi,
@@ -1992,19 +2195,32 @@ export function renderPlotterPreview(
     // differences the preview exists to judge. So the floor still applies, and
     // above it the stroke tracks the setting.
     const nibWorld = layout.scale > 0 ? strokeWidthMm / 25.4 / layout.scale : 0;
-    ctx.lineWidth = Math.max(0.4, 0.9 / s, nibWorld);
+    // The hairline floor is a size on *screen*, so it shrinks in world units as
+    // the view zooms in — which is what lets a zoomed preview show the true
+    // nib, and whether the dense tones close up, at any page size.
+    ctx.lineWidth = Math.max(0.4 / view.zoom, 0.9 / (s * view.zoom), nibWorld);
     ctx.lineCap = "round";
     // A pen has no mitres. Matters only once the nib is wide enough to see,
     // which is exactly when it started being drawn at its true width.
     ctx.lineJoin = "round";
-    ctx.beginPath();
-    for (const st of allStrokes(plot)) {
-      ctx.moveTo(st.pts[0][0], st.pts[0][1]);
-      for (let i = 1; i < st.pts.length; i++) {
-        ctx.lineTo(st.pts[i][0], st.pts[i][1]);
+    // One path per pen: the hatch groups in their own colours (a single ink
+    // group unless colour output is on), then the outlines in the ink.
+    const strokeAll = (strokes: PlotterStroke[], color: string) => {
+      ctx.strokeStyle = color;
+      ctx.beginPath();
+      for (const st of strokes) {
+        ctx.moveTo(st.pts[0][0], st.pts[0][1]);
+        for (let i = 1; i < st.pts.length; i++) {
+          ctx.lineTo(st.pts[i][0], st.pts[i][1]);
+        }
       }
+      ctx.stroke();
+    };
+    for (const g of plot.hatchGroups) {
+      strokeAll(g.strokes, g.color);
+      strokeAll(g.borders, g.color);
     }
-    ctx.stroke();
+    strokeAll(plot.outlines, plot.ink);
   }
   ctx.restore();
 }

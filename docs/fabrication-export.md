@@ -490,3 +490,114 @@ every other consumer; the dialog mirrors PlotterDialog's request-id + debounce
 pattern, computes once, and hands the same loops to both the mats preview and
 the SVG builder. `difference` and `intersect` were added to the Clipper API for
 this — same non-zero, cleaned-path shape as `union`.
+
+### Packed layout (`src/lib/multicolor-pack.ts`)
+
+The dialog's second layout. The rotated layout cuts every polygon from every
+colour; **Packed** cuts only what is actually painted in each colour, × a
+**Total copies** count, nested tight on that colour's paper. Use it to get
+several finished copies of the original colouring out of as little card as
+possible.
+
+**The paper fields mean the mat here, and the mat sets the scale.** The design
+fits inside the mat minus its margin, exactly as it fits the paper in the
+rotated layout — so `planMulticolor`, the mat window and `computeMatOutline`
+run unchanged. The colour paper (`sheetWidthMm` / `sheetHeightMm` /
+`sheetMarginMm`) is separate: the pieces are nested onto it at the mat's
+scale. The mats file then holds one black mat per copy (`matTiles`).
+
+**A piece is an edge-connected component of one resolved colour.** Cells that
+touch only at a corner are separate pieces, which is what a blade makes of them
+anyway. Each piece's rings come from `regionRings` over that piece alone, but
+rounded with the **whole artwork's** `boundaryVertexDegrees`, so the corners
+that stay sharp are the ones that stay sharp on screen.
+
+**Placement is on the triangle lattice itself (polyiamond packing), not
+free-form nesting.** Every piece is a union of lattice cells, and a lattice
+translation or a 60° turn about a lattice vertex maps the lattice onto itself.
+So every legal placement is discrete, and overlap is exact integer occupancy:
+no no-fit polygons and no float collision tests. Pieces that sit flush share
+their edges exactly. That is what lets a sheet cut each shared line once, with
+the kerf as the clearance, as in the interlocking cut. Free-form nesting would
+be slower and would pack these shapes *worse*, because flush lattice contact is
+the best fit there is for shapes that came off a lattice. Mirroring is not
+used: the card's face side stays up.
+
+- **The sheet grid.** Row `r`, column `s = 2q + r + (down ? 1 : 0)`. A cell's
+  left extent is `s · SIDE/2`, and it is an up triangle exactly when `s − r` is
+  even, so the cells wholly inside the usable rectangle form a plain
+  `rows × cols` array.
+- **The heuristic.** Greedy first-fit, scored by contact: a piece goes on the
+  first open sheet of its colour with room, at the placement whose outward edges
+  touch the most placed cells and sheet edges. Ties go to the lowest, then
+  leftmost placement. Maximising contact fills concavities and holes before
+  open space, so a small piece lands inside a larger piece's hole for free. The
+  scan stops one row past the lowest occupied row: further down, a placement can
+  touch only the side walls.
+- **Restarts.** Each colour tries four orderings (largest first, most perimeter
+  first, two seeded shuffles of largest-first), and the run with the fewest
+  sheets wins, then the emptiest last sheet. Above 600 and 1,500 placements it
+  drops to two orderings, then one. That is **a count, not a time budget**, so
+  the preview and the exported file always agree on every machine. A seeded
+  PRNG does the same job for the shuffles.
+- **Round corners and the halo.** Rounding is symmetric: a convex corner loses
+  material, and a concave one gains a fillet that bulges into the cells beyond
+  the piece. Those cells are the piece's halo, and nothing else may occupy them.
+  The halo is found by sampling each flattened chord at its quarter points and
+  keeping the outside cells a sample falls *strictly* inside. Midpoints alone
+  are not enough: a fillet flattened to one chord across a 120° wedge has its
+  midpoint on the lattice line between the two cells. Halos may spill into the
+  margin but never onto a placed piece or another halo.
+
+**Cut lines (`packedSheetCuts`).** Straight stretches all lie on lattice lines,
+so they are joined by a one-dimensional interval union per line
+(`unionSpans`). This also handles the partial overlap that rounding creates: a
+rounded corner shortens its own edge while the flush neighbour still runs it in
+full, and the union keeps the longer. Arc chords are deduplicated on welded
+endpoints. Everything is then chained by `chainSegments` (shared with the
+interlocking cut).
+
+**Three files:**
+
+- **Sheets** — one tile per sheet, with nothing but the deduplicated cut path,
+  stroked in the sheet's colour. It has **no fills and no text**. Cutting
+  software that cuts every shape's outline (Cricut does) would recut a filled
+  piece on top of the path and try to cut a label.
+- **Mats** — one black mat per copy.
+- **Map** — for looking at, not cutting. It holds the numbered assembly map,
+  then every sheet with the same numbers. A number names one shape in the
+  artwork, so every copy of that shape carries the same number.
+
+The rotated layout's options are built exactly as before, so its files are
+**byte-identical** to the pre-packed export whenever they fit the cutting mat
+(below). This was checked across three examples × rounding × outline modes.
+
+### Splitting the cut files to the cutting mat (`paginateCutTiles`)
+
+The machine's mat is **8.5 × 12 in** (`CUT_MAT_MM`). A cut file bigger than
+that cannot be loaded in one go, so every **cut** file in this dialog is split
+across files that each fit the mat. That covers both layouts' sheets and both
+layouts' mats. The packed map is for viewing and is always one file.
+
+- **If the whole tiled layout fits the mat, it is one file, laid out exactly as
+  before**, using the square-ish `layerCount` grid. Nothing that used to fit
+  changes by a byte.
+- **Otherwise every file is filled to the mat.** It takes as many columns and
+  rows of tiles as fit, spacing included, in reading order.
+- **A tile is turned 90° when that fits more per mat.** Upright wins a tie.
+  Two 5 × 7 in sheets do not fit side by side upright, but turned to 7 × 5 they
+  stack two to a mat. The turn is applied by the layer's own `transform`: the
+  tile is drawn at the origin and placed by `translate(ox + tileH, oy)
+  rotate(90)`, so no builder has to know about turning. `layoutCutFiles` owns
+  this.
+- **A tile larger than the mat either way round** still gets a file of its
+  own, and the dialog warns that it will not fit the machine.
+
+The dialog downloads a split export as **one zip**, with the files numbered in
+cutting order (fflate, already used for 3MF). A burst of separate downloads is
+what browsers block.
+
+Verified headless on the examples: every piece × copy is placed once, there is
+zero overlap area between any two placed pieces (Clipper intersect, rounded and
+not), and no segment repeats in any sheet's cut path. Timing: a 1,591-piece
+design packs two copies in about 3 s, and a 150-piece one in about 0.1 s.

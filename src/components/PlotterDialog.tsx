@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { PenLine, X } from "lucide-react";
+import { PenLine, Printer, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { cn, normalizeProjectFilename } from "@/lib/utils";
 import type { Layer } from "@/hooks/use-history";
@@ -17,6 +17,7 @@ import {
   MIN_PAGE_IN,
   PAGE_SIZES,
   allStrokes,
+  borderStrokes,
   buildPlotterPlot,
   plotterDensities,
   plotterLayout,
@@ -28,6 +29,9 @@ import {
   type PlotterPlot,
   type PlotterSettings,
 } from "@/lib/plotter-export";
+import { usePreviewZoom } from "@/hooks/use-preview-zoom";
+import { PreviewZoomControls } from "@/components/PreviewZoomControls";
+import { PlotMachineView } from "@/components/PlotMachineView";
 
 /**
  * Plotter export dialog.
@@ -239,8 +243,27 @@ export function PlotterDialog({
   const ladder = useMemo(() => plotterDensities(settings), [settings]);
   const darkPaper = settings.pen === "white-on-black";
 
+  // The plot-to-machine view replaces the settings inside the same frame, so a
+  // trip there and back keeps every export setting. It never survives a close:
+  // the dialog always reopens on its settings.
+  const [machineView, setMachineView] = useState(false);
+  const [wasOpen, setWasOpen] = useState(open);
+  if (open !== wasOpen) {
+    setWasOpen(open);
+    if (!open) setMachineView(false);
+  }
+
+  // A new sheet starts back at the fit. Every other setting keeps the view,
+  // so a density or nib can be tuned while zoomed in on the detail it affects.
+  const preview = usePreviewZoom(
+    wrapRef,
+    open && !machineView,
+    `${settings.pageSize}|${settings.landscape}|${settings.customWidthIn}|${settings.customHeightIn}`,
+  );
+  const previewView = preview.view;
+
   useEffect(() => {
-    if (!open) return;
+    if (!open || machineView) return;
     const wrap = wrapRef.current;
     if (!wrap) return;
     const draw = () => {
@@ -249,17 +272,34 @@ export function PlotterDialog({
       const dpr = window.devicePixelRatio || 1;
       const w = Math.max(1, Math.round(wrap.clientWidth * dpr));
       const h = Math.max(1, Math.round(wrap.clientHeight * dpr));
-      renderPlotterPreview(c, plot, layout, w, h, settings.strokeWidthMm);
+      renderPlotterPreview(
+        c,
+        plot,
+        layout,
+        w,
+        h,
+        settings.strokeWidthMm,
+        previewView,
+      );
       c.style.width = `${wrap.clientWidth}px`;
       c.style.height = `${wrap.clientHeight}px`;
     };
-    draw();
-    const ro = new ResizeObserver(draw);
+    // One draw per frame: a wheel or drag burst changes the view many times a
+    // frame, and each change re-runs this effect — the cleanup cancels the
+    // frame the last run scheduled, so only the latest view is ever drawn.
+    let frame = requestAnimationFrame(draw);
+    const ro = new ResizeObserver(() => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(draw);
+    });
     ro.observe(wrap);
-    return () => ro.disconnect();
+    return () => {
+      cancelAnimationFrame(frame);
+      ro.disconnect();
+    };
     // `layout` already changes identity with the settings, but the nib is read
     // straight out of `settings` here, so it has to be named for itself.
-  }, [open, plot, layout, settings.strokeWidthMm]);
+  }, [open, machineView, plot, layout, settings.strokeWidthMm, previewView]);
 
   const handleExport = useCallback(() => {
     if (!plot || !layout || layout.invalid || allStrokes(plot).length === 0) {
@@ -283,11 +323,26 @@ export function PlotterDialog({
   const canExport = hasStrokes && !!layout && !layout.invalid;
   const fitPage = settings.pageSize === "fit";
 
+  // The plot modal is its own, much larger frame; the export dialog steps
+  // aside while it is up and comes back, settings intact, on its way out.
+  if (machineView && plot && layout) {
+    return (
+      <PlotMachineView
+        plot={plot}
+        layout={layout}
+        onBack={() => setMachineView(false)}
+        onClose={() => onOpenChange(false)}
+      />
+    );
+  }
+
   return createPortal(
     <>
       <div
         className="fixed inset-0 z-50 bg-black/20"
-        onClick={() => onOpenChange(false)}
+        // Not while plotting: a stray click outside would unmount the view
+        // and stop the pen mid-sheet.
+        onClick={() => !machineView && onOpenChange(false)}
       />
       <div
         className="fixed z-50 p-4 bg-card/95 backdrop-blur-md border rounded-xl shadow-2xl flex flex-col gap-3 w-[46rem] max-w-[calc(100vw-2rem)] h-[40rem] max-h-[calc(100vh-2rem)]"
@@ -311,9 +366,21 @@ export function PlotterDialog({
         <div className="flex-1 min-h-0 flex flex-col sm:flex-row gap-4">
           <div
             ref={wrapRef}
-            className="flex-1 min-w-0 min-h-0 relative rounded-lg border border-white/10 bg-black/30 overflow-hidden"
+            {...preview.bind}
+            className={cn(
+              "flex-1 min-w-0 min-h-0 relative rounded-lg border border-white/10 bg-black/30 overflow-hidden touch-none select-none",
+              preview.zoomed
+                ? "cursor-grab active:cursor-grabbing"
+                : "cursor-zoom-in",
+            )}
           >
             <canvas ref={canvasRef} className="absolute inset-0" />
+            {plot && (
+              <PreviewZoomControls
+                zoom={previewView.zoom}
+                onFit={preview.reset}
+              />
+            )}
           </div>
 
           <div className="sm:w-72 shrink-0 min-h-0 overflow-y-auto pr-1 divide-y divide-white/10">
@@ -359,6 +426,30 @@ export function PlotterDialog({
                 ))}
               </div>
 
+              <label className="flex items-center gap-2.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={settings.colorHatch}
+                  onChange={(e) =>
+                    onSettingsChange({ colorHatch: e.target.checked })
+                  }
+                  className="size-4 rounded accent-amber-400"
+                />
+                <span className="text-xs text-muted-foreground">
+                  Color hatch — one layer per palette color
+                </span>
+              </label>
+              {settings.colorHatch && (
+                <p className="text-[11px] leading-relaxed text-muted-foreground">
+                  {settings.fillStyle === "drawn"
+                    ? "Each hatch mark plots in its own color"
+                    : "Each hatch stroke plots in the color of the shape it fills"}
+                  . No {darkPaper ? "white" : "black"} outlines: every border
+                  between two colors is drawn in the darker one. One layer per
+                  color, so each can go on its own pen.
+                </p>
+              )}
+
               <Slider
                 label="Nib"
                 value={settings.strokeWidthMm}
@@ -366,7 +457,9 @@ export function PlotterDialog({
                 max={2}
                 step={0.05}
                 display={settings.strokeWidthMm.toFixed(2)}
-                onChange={(strokeWidthMm) => onSettingsChange({ strokeWidthMm })}
+                onChange={(strokeWidthMm) =>
+                  onSettingsChange({ strokeWidthMm })
+                }
               />
             </Section>
 
@@ -378,7 +471,9 @@ export function PlotterDialog({
                 <select
                   value={settings.pageSize}
                   onChange={(e) =>
-                    onSettingsChange({ pageSize: e.target.value as PageSizeId })
+                    onSettingsChange({
+                      pageSize: e.target.value as PageSizeId,
+                    })
                   }
                   className="flex-1 min-w-0 h-8 rounded-md border border-input bg-background px-1.5 text-xs text-foreground outline-none focus:border-ring focus:ring-1 focus:ring-ring"
                 >
@@ -463,7 +558,6 @@ export function PlotterDialog({
                 display={settings.marginIn.toFixed(2)}
                 onChange={(marginIn) => onSettingsChange({ marginIn })}
               />
-
             </Section>
 
             <Section title="Tone">
@@ -497,34 +591,34 @@ export function PlotterDialog({
                   would silently do nothing. */}
               {settings.fillStyle !== "drawn" && (
                 <>
-              <Slider
-                label="Min density"
-                value={settings.minDensity}
-                min={MIN_DENSITY}
-                max={MAX_DENSITY}
-                step={1}
-                display={String(settings.minDensity)}
-                onChange={(minDensity) =>
-                  onSettingsChange({
-                    minDensity,
-                    maxDensity: Math.max(minDensity, settings.maxDensity),
-                  })
-                }
-              />
-              <Slider
-                label="Max density"
-                value={settings.maxDensity}
-                min={MIN_DENSITY}
-                max={MAX_DENSITY}
-                step={1}
-                display={String(settings.maxDensity)}
-                onChange={(maxDensity) =>
-                  onSettingsChange({
-                    maxDensity,
-                    minDensity: Math.min(maxDensity, settings.minDensity),
-                  })
-                }
-              />
+                  <Slider
+                    label="Min density"
+                    value={settings.minDensity}
+                    min={MIN_DENSITY}
+                    max={MAX_DENSITY}
+                    step={1}
+                    display={String(settings.minDensity)}
+                    onChange={(minDensity) =>
+                      onSettingsChange({
+                        minDensity,
+                        maxDensity: Math.max(minDensity, settings.maxDensity),
+                      })
+                    }
+                  />
+                  <Slider
+                    label="Max density"
+                    value={settings.maxDensity}
+                    min={MIN_DENSITY}
+                    max={MAX_DENSITY}
+                    step={1}
+                    display={String(settings.maxDensity)}
+                    onChange={(maxDensity) =>
+                      onSettingsChange({
+                        maxDensity,
+                        minDensity: Math.min(maxDensity, settings.minDensity),
+                      })
+                    }
+                  />
                 </>
               )}
 
@@ -556,7 +650,9 @@ export function PlotterDialog({
                       type="checkbox"
                       checked={settings.linkHatchEnds}
                       onChange={(e) =>
-                        onSettingsChange({ linkHatchEnds: e.target.checked })
+                        onSettingsChange({
+                          linkHatchEnds: e.target.checked,
+                        })
                       }
                       className="size-4 rounded accent-amber-400"
                     />
@@ -633,8 +729,11 @@ export function PlotterDialog({
               <>
                 {layout.pageW.toFixed(2)} &times; {layout.pageH.toFixed(2)} in
                 page &middot; {layout.artW.toFixed(2)} &times;{" "}
-                {layout.artH.toFixed(2)} in drawing &middot;{" "}
-                {plot.hatch.length} hatch + {plot.outlines.length} outline
+                {layout.artH.toFixed(2)} in drawing &middot; {plot.hatch.length}{" "}
+                hatch{" "}
+                {plot.colored
+                  ? `+ ${borderStrokes(plot).length} border in ${plot.hatchGroups.length} color${plot.hatchGroups.length === 1 ? "" : "s"}`
+                  : `+ ${plot.outlines.length} outline`}
                 &middot; {toInches(plot.penDownLength).toFixed(0)} in down
                 &middot; {toInches(plot.penUpLength).toFixed(0)} in up
                 <span className="text-muted-foreground/50">
@@ -649,6 +748,15 @@ export function PlotterDialog({
             className="px-3 py-2 rounded-md text-sm text-muted-foreground hover:bg-accent"
           >
             Cancel
+          </button>
+          <button
+            onClick={() => setMachineView(true)}
+            disabled={!canExport || building}
+            title="Simulate, then plot straight to an AxiDraw — one colour at a time"
+            className="flex items-center gap-2 px-3 py-2 rounded-md border border-white/10 hover:bg-accent disabled:opacity-40 text-sm"
+          >
+            <Printer className="w-4 h-4" />
+            Plot&hellip;
           </button>
           <button
             onClick={handleExport}

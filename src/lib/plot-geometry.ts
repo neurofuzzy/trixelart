@@ -119,13 +119,7 @@ class PointWeld {
  * It also does strictly better than the union it replaces. `joinRuns` can only
  * merge runs that lie on the *same lattice line*, so a stroke stops dead at
  * every change of direction; chaining on welded vertices lets a stroke turn a
- * corner and follow a whole contour in one pen-down.
- *
- * Trails are started at odd-degree vertices first. Those are the ones that
- * cannot sit in the middle of a trail, so consuming them first keeps the export
- * from stranding them as short leftovers once the loops around them are gone.
- * At a junction the walk prefers the smallest turn, so it runs *through* a
- * crossing rather than hairpinning out of it.
+ * corner and follow a whole contour in one pen-down. The walk is `trails`.
  */
 export function boundaryStrokes(regions: PlotRegion[]): PlotPoly[] {
   const weld = new PointWeld();
@@ -146,6 +140,72 @@ export function boundaryStrokes(regions: PlotRegion[]): PlotPoly[] {
       }
     }
   }
+  return trails(weld, edges);
+}
+
+/**
+ * Every region boundary, drawn once, **in a colour**: the darker of the two
+ * regions it separates, or the region's own colour where it is the artwork's
+ * outer edge and has no second side. Chained into strokes one colour at a time,
+ * so each colour's borders join only with each other — they go on that
+ * colour's pen.
+ *
+ * The same welding as `boundaryStrokes`, and it works for the same reason:
+ * neighbouring regions carry a shared boundary in both their rings — the same
+ * points, reversed, rounded corners included — so a welded edge seen twice is
+ * a seam, and the two regions that brought it are its two sides. The one place
+ * that can fail is a rounded run through a degree-4 junction, where the two
+ * rings flatten the arc differently (see `docs/exports.md`): each side then
+ * reads as an outer edge and the stretch is drawn once in each colour.
+ *
+ * `darker(a, b)` picks the colour a seam is drawn in.
+ */
+export function colorBorderStrokes(
+  regions: PlotRegion[],
+  darker: (a: string, b: string) => string,
+): Map<string, PlotPoly[]> {
+  const weld = new PointWeld();
+  const sides = new Map<string, { a: number; b: number; fills: string[] }>();
+
+  for (const region of regions) {
+    for (const ring of region.rings) {
+      const ids = ring.map(([x, y]) => weld.id(x, y));
+      for (let i = 0; i < ids.length; i++) {
+        const a = ids[i];
+        const b = ids[(i + 1) % ids.length];
+        if (a === b) continue;
+        const key = a < b ? `${a}|${b}` : `${b}|${a}`;
+        const edge = sides.get(key);
+        if (edge) {
+          if (!edge.fills.includes(region.fill)) edge.fills.push(region.fill);
+        } else sides.set(key, { a, b, fills: [region.fill] });
+      }
+    }
+  }
+
+  const byColor = new Map<string, [number, number][]>();
+  for (const { a, b, fills } of sides.values()) {
+    const color = fills.length > 1 ? darker(fills[0], fills[1]) : fills[0];
+    const list = byColor.get(color);
+    if (list) list.push([a, b]);
+    else byColor.set(color, [[a, b]]);
+  }
+
+  const out = new Map<string, PlotPoly[]>();
+  for (const [color, edges] of byColor) out.set(color, trails(weld, edges));
+  return out;
+}
+
+/**
+ * Walks a set of welded edges into as few trails as it can.
+ *
+ * Trails are started at odd-degree vertices first. Those are the ones that
+ * cannot sit in the middle of a trail, so consuming them first keeps the export
+ * from stranding them as short leftovers once the loops around them are gone.
+ * At a junction the walk prefers the smallest turn, so it runs *through* a
+ * crossing rather than hairpinning out of it.
+ */
+function trails(weld: PointWeld, edges: [number, number][]): PlotPoly[] {
   if (edges.length === 0) return [];
 
   const n = weld.pts.length;
