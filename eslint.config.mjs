@@ -3,6 +3,11 @@ import { createRequire } from "module";
 const require = createRequire(import.meta.url);
 
 const eslintConfig = [
+  {
+    // Vendored nib subset (see its README): kept byte-identical to upstream,
+    // so it is not held to this project's lint rules.
+    ignores: ["src/lib/plot/vendor/**"],
+  },
   ...require("eslint-config-next"),
   ...require("eslint-config-next/core-web-vitals"),
   ...require("eslint-config-next/typescript"),

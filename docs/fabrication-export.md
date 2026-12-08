@@ -406,3 +406,198 @@ file will cut. Then:
   outright, without measuring, loses most of the sites on a woven design — and
   the dialog has to *pass* `neck` for the test to mean anything, which it did
   not at first.
+
+---
+
+## 11. The multicolor ("flat") cut (`src/lib/multicolor-export.ts`)
+
+A sibling of the stack cut: each color becomes its own **flat silhouette
+sheet**, carrying every region polygon of the design, so any polygon comes out
+in any color and assembly is colour-cycled with zero paper wasted. Every tile
+also carries the mat structure — the sheet's rectangle with the design's
+rounded silhouette as its window — so the leftover of a cut sheet is already a
+coloured mat.
+
+### Outline mats
+
+Optionally (mats file only; the pieces are untouched), the mat keeps an
+**outline band of a chosen thickness along every colour boundary**. This is
+the outline layer effect's geometry lifted from ink to cut area: the merged
+artwork is one multi-region layer, and the band is its centred stroke —
+
+```text
+bands = (∪ᵢ grow(Rᵢ, +h)) \ (∪ᵢ grow(Rᵢ, −h))     h = thickness / 2
+```
+
+computed by `computeMatOutline` over `plan.regionRings` (the rounded regions,
+so the bands hug exactly what the pieces hug). **Per-region offsets, never one
+union-level offset** — a boolean on the merged silhouette cannot see interior
+colour seams, and the seams are the point. Full-size pieces overlap the seam
+bands, so an outlined mat is a backing and alignment guide rather than a flush
+fit.
+
+Two visible-form decisions:
+
+- **The silhouette's own band is replaced by the page rect**, so a piece still
+  sits flush against the window edge. The band is still *built*: where each
+  interior seam meets the silhouette it is what welds that seam's band to the
+  frame body across the silhouette line (a bare seam band stops half a width
+  short of contact); the final union then absorbs it invisibly into the page.
+- **Non-zero winding, not even-odd.** The result is one boolean union, emitted
+  as plain loops; nesting resolves by winding instead of parity.
+
+**Outer-edge mode** (`matOutlineOuter`) keeps the design's own edge instead:
+the page rect is left out of the final union and the outline network *is* the
+mat — line-art in the shape of the artwork, with no rectangle cut at all. This
+costs nothing extra to compute, because the silhouette's band was already in
+the set and the attach predicate already identifies it: it is the one
+component overlapping the frame body, and every seam chain rides to it across
+the silhouette line. The floating rule carries over unchanged; the only
+degenerate case is a margin smaller than half the thickness, where the page
+clip severs every component's outward contact — the builder then degrades to
+the backed mat rather than cutting nothing. The preview drops the per-tile
+paper bound in this mode, since no rectangle is cut.
+
+The user's two rules, both enforced in `computeMatOutline`:
+
+- **Nothing thinner than 3 mm is offered; band fragments narrower than 2.75 mm
+  are pruned** (`MIN_MAT_OUTLINE_MM`, `PRUNE_WIDTH_MM`). The thickness field
+  clamps to the first; an opening — erode by half the second, dilate back —
+  removes band fragments narrower than it: slivers pinched off where two seams
+  run close, thin shapes swallowed whole by their own band. The prune threshold
+  sits deliberately *below* the clamp: the opening takes half of it out of each
+  side of a band, so a threshold equal to the minimum would make a band cut at
+  exactly 3 mm erase itself (observed: at 3 mm the cleanup ate whole mats).
+  The 0.25 mm margin keeps the smallest allowed band intact.
+- **No floating edges**: a band component is kept only where it overlaps the
+  frame body with positive area (the paper outside the silhouette, always one
+  connected piece — the complement of a bounded blob in a rectangle). Zero-area
+  contact does not count, because a cut along a tangent falls apart anyway;
+  this is also what makes the filter cause-agnostic. Isolation is the common
+  case (an island's grout ring inside another colour reaches nothing else);
+  rounding contributes the rest, since bands derive from the rounded rings and
+  a chain welded only through geometry that rounding pulls apart drops with it.
+  Verified on a synthetic buried island: the dropped material equals the ring
+  estimate to within a few percent, all of it interior.
+
+Grouping loops back into components after the booleans is sign-led: Clipper
+winds outers positive and holes negative here, so each negative loop joins the
+smallest positive ring containing it — containment alone would swallow an
+island outer sitting inside another component's hole.
+
+Clipper loads on demand (`clipper-offset.ts`), so the computation is async like
+every other consumer; the dialog mirrors PlotterDialog's request-id + debounce
+pattern, computes once, and hands the same loops to both the mats preview and
+the SVG builder. `difference` and `intersect` were added to the Clipper API for
+this — same non-zero, cleaned-path shape as `union`.
+
+### Packed layout (`src/lib/multicolor-pack.ts`)
+
+The dialog's second layout. The rotated layout cuts every polygon from every
+colour; **Packed** cuts only what is actually painted in each colour, × a
+**Total copies** count, nested tight on that colour's paper. Use it to get
+several finished copies of the original colouring out of as little card as
+possible.
+
+**The paper fields mean the mat here, and the mat sets the scale.** The design
+fits inside the mat minus its margin, exactly as it fits the paper in the
+rotated layout — so `planMulticolor`, the mat window and `computeMatOutline`
+run unchanged. The colour paper (`sheetWidthMm` / `sheetHeightMm` /
+`sheetMarginMm`) is separate: the pieces are nested onto it at the mat's
+scale. The mats file then holds one black mat per copy (`matTiles`).
+
+**A piece is an edge-connected component of one resolved colour.** Cells that
+touch only at a corner are separate pieces, which is what a blade makes of them
+anyway. Each piece's rings come from `regionRings` over that piece alone, but
+rounded with the **whole artwork's** `boundaryVertexDegrees`, so the corners
+that stay sharp are the ones that stay sharp on screen.
+
+**Placement is on the triangle lattice itself (polyiamond packing), not
+free-form nesting.** Every piece is a union of lattice cells, and a lattice
+translation or a 60° turn about a lattice vertex maps the lattice onto itself.
+So every legal placement is discrete, and overlap is exact integer occupancy:
+no no-fit polygons and no float collision tests. Pieces that sit flush share
+their edges exactly. That is what lets a sheet cut each shared line once, with
+the kerf as the clearance, as in the interlocking cut. Free-form nesting would
+be slower and would pack these shapes *worse*, because flush lattice contact is
+the best fit there is for shapes that came off a lattice. Mirroring is not
+used: the card's face side stays up.
+
+- **The sheet grid.** Row `r`, column `s = 2q + r + (down ? 1 : 0)`. A cell's
+  left extent is `s · SIDE/2`, and it is an up triangle exactly when `s − r` is
+  even, so the cells wholly inside the usable rectangle form a plain
+  `rows × cols` array.
+- **The heuristic.** Greedy first-fit, scored by contact: a piece goes on the
+  first open sheet of its colour with room, at the placement whose outward edges
+  touch the most placed cells and sheet edges. Ties go to the lowest, then
+  leftmost placement. Maximising contact fills concavities and holes before
+  open space, so a small piece lands inside a larger piece's hole for free. The
+  scan stops one row past the lowest occupied row: further down, a placement can
+  touch only the side walls.
+- **Restarts.** Each colour tries four orderings (largest first, most perimeter
+  first, two seeded shuffles of largest-first), and the run with the fewest
+  sheets wins, then the emptiest last sheet. Above 600 and 1,500 placements it
+  drops to two orderings, then one. That is **a count, not a time budget**, so
+  the preview and the exported file always agree on every machine. A seeded
+  PRNG does the same job for the shuffles.
+- **Round corners and the halo.** Rounding is symmetric: a convex corner loses
+  material, and a concave one gains a fillet that bulges into the cells beyond
+  the piece. Those cells are the piece's halo, and nothing else may occupy them.
+  The halo is found by sampling each flattened chord at its quarter points and
+  keeping the outside cells a sample falls *strictly* inside. Midpoints alone
+  are not enough: a fillet flattened to one chord across a 120° wedge has its
+  midpoint on the lattice line between the two cells. Halos may spill into the
+  margin but never onto a placed piece or another halo.
+
+**Cut lines (`packedSheetCuts`).** Straight stretches all lie on lattice lines,
+so they are joined by a one-dimensional interval union per line
+(`unionSpans`). This also handles the partial overlap that rounding creates: a
+rounded corner shortens its own edge while the flush neighbour still runs it in
+full, and the union keeps the longer. Arc chords are deduplicated on welded
+endpoints. Everything is then chained by `chainSegments` (shared with the
+interlocking cut).
+
+**Three files:**
+
+- **Sheets** — one tile per sheet, with nothing but the deduplicated cut path,
+  stroked in the sheet's colour. It has **no fills and no text**. Cutting
+  software that cuts every shape's outline (Cricut does) would recut a filled
+  piece on top of the path and try to cut a label.
+- **Mats** — one black mat per copy.
+- **Map** — for looking at, not cutting. It holds the numbered assembly map,
+  then every sheet with the same numbers. A number names one shape in the
+  artwork, so every copy of that shape carries the same number.
+
+The rotated layout's options are built exactly as before, so its files are
+**byte-identical** to the pre-packed export whenever they fit the cutting mat
+(below). This was checked across three examples × rounding × outline modes.
+
+### Splitting the cut files to the cutting mat (`paginateCutTiles`)
+
+The machine's mat is **8.5 × 12 in** (`CUT_MAT_MM`). A cut file bigger than
+that cannot be loaded in one go, so every **cut** file in this dialog is split
+across files that each fit the mat. That covers both layouts' sheets and both
+layouts' mats. The packed map is for viewing and is always one file.
+
+- **If the whole tiled layout fits the mat, it is one file, laid out exactly as
+  before**, using the square-ish `layerCount` grid. Nothing that used to fit
+  changes by a byte.
+- **Otherwise every file is filled to the mat.** It takes as many columns and
+  rows of tiles as fit, spacing included, in reading order.
+- **A tile is turned 90° when that fits more per mat.** Upright wins a tie.
+  Two 5 × 7 in sheets do not fit side by side upright, but turned to 7 × 5 they
+  stack two to a mat. The turn is applied by the layer's own `transform`: the
+  tile is drawn at the origin and placed by `translate(ox + tileH, oy)
+  rotate(90)`, so no builder has to know about turning. `layoutCutFiles` owns
+  this.
+- **A tile larger than the mat either way round** still gets a file of its
+  own, and the dialog warns that it will not fit the machine.
+
+The dialog downloads a split export as **one zip**, with the files numbered in
+cutting order (fflate, already used for 3MF). A burst of separate downloads is
+what browsers block.
+
+Verified headless on the examples: every piece × copy is placed once, there is
+zero overlap area between any two placed pieces (Clipper intersect, rounded and
+not), and no segment repeats in any sheet's cut path. Timing: a 1,591-piece
+design packs two copies in about 3 s, and a 150-piece one in about 0.1 s.

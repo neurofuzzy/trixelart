@@ -448,13 +448,13 @@ export function cutPolylines(cellKeys: string[]): Pt[][] {
       if (!segs.has(id)) segs.set(id, [a, b]);
     }
   }
-  return chain([...segs.values()]);
+  return chainSegments([...segs.values()]);
 }
 
 /** Greedily walks segments into polylines, extending both ends while a
  *  continuation exists. Three pieces meeting at a vertex leave the choice
  *  ambiguous; any of them is as good as another for a cutter. */
-function chain(segs: [Pt, Pt][]): Pt[][] {
+export function chainSegments(segs: [Pt, Pt][]): Pt[][] {
   const at = new Map<string, number[]>();
   segs.forEach(([a, b], i) => {
     for (const k of [worldKey(a), worldKey(b)]) {
