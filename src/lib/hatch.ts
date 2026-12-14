@@ -83,7 +83,7 @@ export const DIR_MASK_MAX = 63;
 export const ARC_STEPS = 8;
 
 export const MIN_DENSITY = 4;
-export const MAX_DENSITY = 16;
+export const MAX_DENSITY = 20;
 export const MIN_WEIGHT = 0.5;
 export const MAX_WEIGHT = 8;
 

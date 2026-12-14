@@ -123,18 +123,18 @@ export async function toggleMotors(): Promise<"released" | "armed"> {
 }
 
 /**
- * Seek the machine's own home corner (firmware `HM`). Absolute, so it is right
- * even after a Stop has left software tracking stale — the recovery path. It
- * redefines the origin as the machine corner, so the paper origin is gone.
+ * Return to the origin by the firmware's step count (see
+ * `PlotSession.homeMachine`). Absolute, so it is right even after a Stop has
+ * left software tracking stale — the recovery path. The origin is kept.
  *
  * nib's relative `home()` is deliberately not exposed: after an abort the
  * tracked position is the end of the last *completed* stroke while the arm sits
  * mid-stroke, so a relative return travels the wrong delta.
  */
-export async function homeMachine(): Promise<void> {
+export async function homeMachine(profile?: Profile): Promise<void> {
   const s = state.session;
   if (!s) throw new Error("Not connected.");
-  await s.homeMachine();
+  await s.homeMachine(profile);
   set({ motorsReleased: false });
 }
 
@@ -165,6 +165,9 @@ export interface PlotRig {
   delayUp: number;
   delayDown: number;
   follow: boolean;
+  /** Draw every stroke back and forth (`retracePass`): a pen property —
+   *  how much ink it lays down in one go — so it lives with the rig. */
+  retrace: boolean;
 }
 
 export const RIG_KEY = "trixel-plot-machine";
@@ -178,6 +181,7 @@ export const DEFAULT_RIG: PlotRig = {
   delayUp: 0,
   delayDown: 0,
   follow: true,
+  retrace: false,
 };
 
 export function loadRig(): PlotRig {
@@ -204,6 +208,8 @@ export function loadRig(): PlotRig {
       delayUp: num(raw.delayUp, 0, 2000, DEFAULT_RIG.delayUp),
       delayDown: num(raw.delayDown, 0, 2000, DEFAULT_RIG.delayDown),
       follow: typeof raw.follow === "boolean" ? raw.follow : DEFAULT_RIG.follow,
+      retrace:
+        typeof raw.retrace === "boolean" ? raw.retrace : DEFAULT_RIG.retrace,
     };
   } catch {
     return DEFAULT_RIG;
@@ -237,8 +243,8 @@ export function rigProfile(rig: PlotRig): Profile {
 /**
  * The paper the plot modal lays copies on. `paper` is a `PAGE_SIZES` id, or
  * `"export"` for the export's own page. Persisted beside the rig, since the
- * paper in the drawer tends to stay the same from plot to plot; the copy count
- * is not, being a per-job decision.
+ * paper in the drawer, and how many cards go on it, tend to stay the same from
+ * plot to plot.
  */
 export interface PlotSheetPrefs {
   paper: string;
@@ -255,6 +261,16 @@ export interface PlotSheetPrefs {
   pageGapIn: number;
   /** Trim ticks around a sheet of copies, plotted as a last pass. */
   cutMarks: boolean;
+  /** Copies asked for — a request, not what fits (see the view's hint). */
+  copies: number;
+  /**
+   * The sheet's margin per kind of copy, inches; `null` until set, which means
+   * the kind's default (0 for pages, the export's margin for drawings). Kept
+   * per kind for the same reason as the spacing, and `null` rather than a
+   * number so an untouched drawing margin keeps following the export's.
+   */
+  pageMarginIn: number | null;
+  drawingMarginIn: number | null;
 }
 
 export const SHEET_KEY = "trixel-plot-sheet";
@@ -266,7 +282,13 @@ export const DEFAULT_SHEET: PlotSheetPrefs = {
   gapIn: 0.25,
   pageGapIn: 0,
   cutMarks: false,
+  copies: 1,
+  pageMarginIn: null,
+  drawingMarginIn: null,
 };
+
+/** The copy-count cap, shared by the view's + button and the loader. */
+export const MAX_COPIES = 99;
 
 export function loadSheetPrefs(): PlotSheetPrefs {
   try {
@@ -274,10 +296,13 @@ export function loadSheetPrefs(): PlotSheetPrefs {
       localStorage.getItem(SHEET_KEY) ?? "null",
     ) as Partial<Record<keyof PlotSheetPrefs, unknown>> | null;
     if (!raw) return DEFAULT_SHEET;
-    const inches = (v: unknown, d: number) =>
+    const inches = (v: unknown, d: number, max = 2) =>
       typeof v === "number" && Number.isFinite(v)
-        ? Math.min(2, Math.max(0, v))
+        ? Math.min(max, Math.max(0, v))
         : d;
+    // The margin slider's range.
+    const margin = (v: unknown) =>
+      typeof v === "number" && Number.isFinite(v) ? inches(v, 0, 1.5) : null;
     return {
       paper: typeof raw.paper === "string" ? raw.paper : DEFAULT_SHEET.paper,
       tile: raw.tile === "drawing" ? "drawing" : "page",
@@ -287,6 +312,12 @@ export function loadSheetPrefs(): PlotSheetPrefs {
         typeof raw.cutMarks === "boolean"
           ? raw.cutMarks
           : DEFAULT_SHEET.cutMarks,
+      copies:
+        typeof raw.copies === "number" && Number.isFinite(raw.copies)
+          ? Math.min(MAX_COPIES, Math.max(1, Math.round(raw.copies)))
+          : DEFAULT_SHEET.copies,
+      pageMarginIn: margin(raw.pageMarginIn),
+      drawingMarginIn: margin(raw.drawingMarginIn),
     };
   } catch {
     return DEFAULT_SHEET;

@@ -45,7 +45,7 @@ No tests configured.
 - Dark mode only (`<html className="dark">`). Theme via CSS variables in `src/app/globals.css`
 - State: React `useState` (no external state lib)
 - Undo/redo: manual history stack capped at 50 entries in `useHistory` hook
-- **`src/lib/plot/vendor/` is vendored** (a nib subset, via watertight-svg) and kept byte-identical: not linted, not restyled. Read its `README.md` before touching it. The AxiDraw plotting built on it is in [docs/exports.md](docs/exports.md), under "Plotting to an AxiDraw"
+- **`src/lib/plot/vendor/` is vendored** (a nib subset, via watertight-svg) and carries marked divergences from nib listed in its README (step-lattice snapping, return home by the firmware step count, serial-reply fixes, an end-of-pass settle, pen-lift commands the right way round), kept in step with watertight's copy: not linted, not restyled. Read its `README.md` before touching it. The AxiDraw plotting built on it is in [docs/exports.md](docs/exports.md), under "Plotting to an AxiDraw"
 - Deployed to GitHub Pages via `.github/workflows/pages.yml` (static export; `GITHUB_PAGES=true` sets `output: export` + `basePath` in `next.config.ts`). Remote image patterns configured for `placehold.co`, `images.unsplash.com`, `picsum.photos`
 - Types are scattered across the files that own them — `CODEMAP.md` lists every one with its module. The two worth knowing without looking: `Symmetry` is declared in `src/lib/hex-flower.ts` **and duplicated** in `src/components/Footer.tsx`, and `HexMode` lives in `Footer.tsx` rather than in a lib
 

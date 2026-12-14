@@ -81,8 +81,8 @@ export function orientLandscape(
 /** One pen's share of the plot: everything drawn in one colour, in order. */
 export interface PlotPass {
   color: string;
-  /** Shown instead of the colour where the pass is not a colour of the
-   *  artwork — the cut marks. */
+  /** What the pass draws, when the colour alone does not say: mono's hatch
+   *  and edges share one ink. Absent for a colour pass. */
   label?: string;
   /** Absolute mm on the machine bed, sheet corner on the origin. */
   strokes: Stroke[];
@@ -100,15 +100,16 @@ export interface PlotPass {
  * `plotterSVG` writes on its groups (inches per world unit), then into mm —
  * only the page offset is left out, because the plot modal chooses its own
  * sheet. **Same order as the file**: colour groups as `hatchGroups` lists them
- * (lightest first), each its hatch then its borders; in mono there is one
- * pass, the hatch then the outlines.
+ * (lightest first), each its hatch then its borders; in mono there are two
+ * passes in the one ink, the hatch then the edges, so the edges can be drawn
+ * with a different pen (or redone) on their own.
  *
  * The size is the export's on purpose. Hatch spacing and the edge gap are set
  * in millimetres at that scale, so a different sheet must never rescale the
  * drawing — it only decides where the drawing goes, and how many fit.
  */
 export interface PlotArtwork {
-  passes: { color: string; strokes: Stroke[] }[];
+  passes: { color: string; label?: string; strokes: Stroke[] }[];
   widthMm: number;
   heightMm: number;
 }
@@ -133,9 +134,11 @@ export function plotterArtwork(
           strokes: [...toStrokes(g.strokes), ...toStrokes(g.borders)],
         }))
       : [
+          { color: plot.ink, label: "Hatch", strokes: toStrokes(plot.hatch) },
           {
             color: plot.ink,
-            strokes: [...toStrokes(plot.hatch), ...toStrokes(plot.outlines)],
+            label: "Edges",
+            strokes: toStrokes(plot.outlines),
           },
         ]
   ).filter((p) => p.strokes.length > 0);
@@ -309,7 +312,7 @@ export function placePasses(
         });
       }
     }
-    return withLengths({ color: pass.color, strokes });
+    return withLengths({ color: pass.color, label: pass.label, strokes });
   });
 }
 
@@ -398,9 +401,111 @@ export function cutMarks(
   return out;
 }
 
-/** The cut marks as their own pass, drawn last in the given ink. */
-export function cutMarkPass(strokes: Stroke[], ink: string): PlotPass {
-  return withLengths({ color: ink, label: "Cut marks", strokes });
+/**
+ * `pass` with the cut marks drawn **first**, in its own pen. Every pen
+ * opens on the same marks, so they prime the pen on paper that will be
+ * trimmed away, and show registration before any artwork is drawn: a pen
+ * that lands beside the previous pen's marks is off. The marks begin at the
+ * block's top-left corner, nearest the origin the pen starts from.
+ */
+export function withCutMarks(pass: PlotPass, marks: Stroke[]): PlotPass {
+  if (marks.length === 0) return pass;
+  return withLengths({
+    color: pass.color,
+    label: pass.label,
+    strokes: [...marks, ...pass.strokes],
+  });
+}
+
+/** Above this many strokes the O(n²) reorder in `retraceStrokes` is skipped,
+ *  as `orderForTravel` skips its own. */
+const MAX_RETRACE_ORDER_N = 8000;
+
+/**
+ * Strokes drawn **back and forth**: each runs to its end and then retraces
+ * itself to where the pen came down, in one pen-down — a second coat of ink
+ * for a pen that lays down too little in one go, at no extra lifts.
+ *
+ * **Re-ordered for it.** `orderForTravel` chose each stroke's direction so it
+ * would finish near the next one, but a retraced stroke finishes where it
+ * began. Linked hatch makes that expensive — one stroke zigzags across a whole
+ * region, so its two ends are far apart — and keeping the old order more than
+ * tripled pinwheel's pen-up travel. So this is the same greedy nearest
+ * neighbour, for a pen that comes back to the end it went down at: the next
+ * stroke is the one with either end nearest that point, started from that end.
+ */
+export function retraceStrokes(strokes: Stroke[]): Stroke[] {
+  const n = strokes.length;
+  // Both ends of every stroke, flat: [ax, ay, bx, by] per stroke. The scan is
+  // n² distance tests, so it reads typed arrays and allocates nothing.
+  const ends = new Float64Array(n * 4);
+  strokes.forEach((s, i) => {
+    const a = s.points[0];
+    const b = s.points[s.points.length - 1];
+    ends.set([a.x, a.y, b.x, b.y], i * 4);
+  });
+  /** Squared distance from (x, y) to stroke i's nearer end; flip if it is b. */
+  const d2 = (i: number, x: number, y: number) => {
+    const dax = ends[i * 4] - x;
+    const day = ends[i * 4 + 1] - y;
+    const dbx = ends[i * 4 + 2] - x;
+    const dby = ends[i * 4 + 3] - y;
+    const da = dax * dax + day * day;
+    const db = dbx * dbx + dby * dby;
+    return db < da ? -db : da; // sign carries the flip
+  };
+
+  const out: Stroke[] = [];
+  let x = 0;
+  let y = 0;
+  const take = (i: number, flip: boolean) => {
+    const fwd = flip ? [...strokes[i].points].reverse() : strokes[i].points;
+    out.push({ points: [...fwd, ...fwd.slice(0, -1).reverse()] });
+    x = fwd[0].x;
+    y = fwd[0].y;
+  };
+
+  if (n > MAX_RETRACE_ORDER_N) {
+    for (let i = 0; i < n; i++) take(i, d2(i, x, y) < 0);
+    return out;
+  }
+  // Strokes not yet taken; a taken one is swapped out with the last, so each
+  // scan only visits what is left. That shuffles the scan order, so a tie —
+  // common on lattice geometry — goes to the earlier stroke explicitly: the
+  // incoming order is already travel-ordered, and following it on a tie is
+  // worth a tenth of the pen-up travel on pinwheel.
+  const left = Int32Array.from({ length: n }, (_, i) => i);
+  for (let m = n; m > 0; m--) {
+    let bestK = 0;
+    let bestD = Infinity;
+    let bestFlip = false;
+    for (let k = 0; k < m; k++) {
+      const s = d2(left[k], x, y);
+      const d = Math.abs(s);
+      if (d < bestD || (d === bestD && left[k] < left[bestK])) {
+        bestD = d;
+        bestK = k;
+        bestFlip = s < 0;
+      }
+    }
+    const i = left[bestK];
+    left[bestK] = left[m - 1];
+    take(i, bestFlip);
+  }
+  return out;
+}
+
+/** The drawing with every pass drawn back and forth (`retraceStrokes`). Done
+ *  on the drawing, before `placePasses`, so the reorder costs one drawing's
+ *  strokes however many copies the sheet holds. */
+export function retraceArtwork(art: PlotArtwork): PlotArtwork {
+  return {
+    ...art,
+    passes: art.passes.map((p) => ({
+      ...p,
+      strokes: retraceStrokes(p.strokes),
+    })),
+  };
 }
 
 /** Pen-up distance for a pass: out from the origin, between strokes, and home
@@ -678,19 +783,21 @@ export class PlotSession {
   }
 
   /**
-   * Seek the machine's own home corner via the firmware's HM command.
+   * Return to the origin — where the motors were last enabled, i.e. the
+   * paper corner set with "Set origin here" — by the firmware's own step
+   * count. Absolute rather than relative, so unlike nib's `home()` this is
+   * correct even after an emergency stop has invalidated software tracking:
+   * it is the recovery path. The origin is unchanged; plotting can resume.
    *
-   * Absolute rather than relative, so unlike `home()` this is correct even
-   * after an emergency stop has invalidated software tracking — it is the
-   * recovery path. The cost is that HM homes to the *machine's* corner, not
-   * the paper origin the user set, and it redefines the origin to that
-   * corner: re-park before plotting again.
-   *
-   * Requires EBB firmware >= 2.6.2; throws a descriptive error otherwise.
+   * With the profile, and firmware that has LM, the move back is accelerated
+   * at its pen-up speed; otherwise it falls back to the firmware's slower HM,
+   * which goes to the same place (EBB firmware >= 2.6.2, else it throws).
    */
-  async homeMachine(): Promise<void> {
+  async homeMachine(profile?: Profile): Promise<void> {
     await this.ensureConnected();
-    await this.backend.homeMachine();
+    await this.backend.homeMachine(
+      profile ? { name: "trixelart", ...profile } : undefined,
+    );
   }
 
   /** De-energise the steppers so the arm can be positioned by hand. */
