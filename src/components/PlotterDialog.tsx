@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { PenLine, Printer, X } from "lucide-react";
+import { Frame, PenLine, Printer, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { cn, normalizeProjectFilename } from "@/lib/utils";
 import type { Layer } from "@/hooks/use-history";
@@ -22,6 +22,8 @@ import {
   plotterDensities,
   plotterLayout,
   plotterSVG,
+  plotterMatSVG,
+  plotterMatWindow,
   renderPlotterPreview,
   type FillStyle,
   type PageSizeId,
@@ -190,10 +192,12 @@ export function PlotterDialog({
 
   // The hatch takes its direction from the hex wedges, so without a hex lattice
   // there is nothing to take a direction from. A contour fill follows each
-  // region's own boundary and needs no lattice at all.
+  // region's own boundary, and a reaction fill grows inside it; neither needs
+  // a lattice at all.
   const canPlot =
     gridDivisions > 0 ||
     settings.fillStyle === "contour" ||
+    settings.fillStyle === "reaction" ||
     // Direction comes from the marks, not from a hex wedge.
     settings.fillStyle === "drawn";
   const roundFraction = useMemo(() => layersRoundFraction(plotted), [plotted]);
@@ -313,6 +317,26 @@ export function PlotterDialog({
     );
     onOpenChange(false);
   }, [plot, layout, settings.strokeWidthMm, projectName, onOpenChange]);
+
+  // The mat: the page minus every occupied trixel, as one compound path, in a
+  // file that lies exactly on the plot's. Separate from Export SVG so the two
+  // can be cut, plotted or layered independently; the dialog stays open, since
+  // the plot file is usually wanted too.
+  const handleExportMat = useCallback(async () => {
+    if (!plot || !layout || layout.invalid) return;
+    const rings = await plotterMatWindow(plotted, gridRotation, plot);
+    if (rings.length === 0) return;
+    const svg = plotterMatSVG(rings, layout, settings.strokeWidthMm, plot.ink);
+    const base = normalizeProjectFilename(projectName) || "trixel";
+    downloadBlob(new Blob([svg], { type: "image/svg+xml" }), `${base}_mat.svg`);
+  }, [
+    plot,
+    layout,
+    plotted,
+    gridRotation,
+    settings.strokeWidthMm,
+    projectName,
+  ]);
 
   if (!open) return null;
 
@@ -566,6 +590,7 @@ export function PlotterDialog({
                   [
                     ["hatch", "Hatch"],
                     ["contour", "Contour"],
+                    ["reaction", "Reaction"],
                     ["drawn", "Drawn"],
                   ] as const
                 ).map(([style, label]) => (
@@ -630,21 +655,71 @@ export function PlotterDialog({
                 </p>
               )}
 
-              {/* Hatch only: a contour's rings are closed loops a full spacing
-                  in from the edge, so they have no ends to blot. */}
+              {settings.fillStyle === "reaction" && (
+                <>
+                  <p className="text-[11px] leading-relaxed text-muted-foreground">
+                    Grows a reaction-diffusion labyrinth through each shape and
+                    trims it to the outline, spaced like the hatch at the same
+                    density. Takes a few seconds; the pattern is kept while the
+                    shapes stay the same.
+                  </p>
+                  {/* Every shape's seeds mix this in, so one click regrows
+                      every shape. It is saved, so a pattern worth plotting
+                      survives a reload. */}
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs text-muted-foreground">
+                      Pattern {settings.reactionSeed + 1}
+                    </span>
+                    <div className="flex gap-1.5">
+                      {settings.reactionSeed > 0 && (
+                        <button
+                          onClick={() =>
+                            onSettingsChange({
+                              reactionSeed: settings.reactionSeed - 1,
+                            })
+                          }
+                          className="rounded-md border border-white/10 px-2 py-1 text-xs text-muted-foreground hover:bg-accent"
+                          title="Back to the previous pattern"
+                        >
+                          Previous
+                        </button>
+                      )}
+                      <button
+                        onClick={() =>
+                          onSettingsChange({
+                            reactionSeed: settings.reactionSeed + 1,
+                          })
+                        }
+                        disabled={building}
+                        className="rounded-md border border-white/10 px-2 py-1 text-xs text-amber-200 hover:bg-accent disabled:opacity-50"
+                        title="Grow every shape again from different seeds"
+                      >
+                        New pattern
+                      </button>
+                    </div>
+                  </div>
+                </>
+              )}
+
+              {/* Hatch and reaction: their lines end on the outlines, where
+                  the pen dwells and blots. A contour's rings are closed loops
+                  a full spacing in from the edge, with no ends to blot. */}
+              {(settings.fillStyle === "hatch" ||
+                settings.fillStyle === "reaction") && (
+                <Slider
+                  label="Edge gap"
+                  value={settings.hatchInsetMm}
+                  min={0}
+                  max={MAX_HATCH_INSET_MM}
+                  step={0.05}
+                  display={settings.hatchInsetMm.toFixed(2)}
+                  onChange={(hatchInsetMm) =>
+                    onSettingsChange({ hatchInsetMm })
+                  }
+                />
+              )}
               {settings.fillStyle === "hatch" && (
                 <>
-                  <Slider
-                    label="Edge gap"
-                    value={settings.hatchInsetMm}
-                    min={0}
-                    max={MAX_HATCH_INSET_MM}
-                    step={0.05}
-                    display={settings.hatchInsetMm.toFixed(2)}
-                    onChange={(hatchInsetMm) =>
-                      onSettingsChange({ hatchInsetMm })
-                    }
-                  />
                   <label className="flex items-center gap-2.5 cursor-pointer">
                     <input
                       type="checkbox"
@@ -658,6 +733,34 @@ export function PlotterDialog({
                     />
                     <span className="text-xs text-muted-foreground">
                       Link hatch ends into one stroke
+                    </span>
+                  </label>
+                  {/* Only linking makes closed rings (a hexagon's wedges
+                      welded all the way round), so this does nothing without
+                      it. Off, nested rings spiral; on, they stay rings with
+                      scattered starts. See `randomRingStarts`. */}
+                  <label
+                    className={cn(
+                      "flex items-center gap-2.5",
+                      settings.linkHatchEnds
+                        ? "cursor-pointer"
+                        : "opacity-50 cursor-not-allowed",
+                    )}
+                    title="Closed hatch rings stay rings, parallel to the edges, each starting at its own random point so blots scatter. Off, nested rings spiral into one stroke."
+                  >
+                    <input
+                      type="checkbox"
+                      checked={settings.randomRingStarts}
+                      disabled={!settings.linkHatchEnds}
+                      onChange={(e) =>
+                        onSettingsChange({
+                          randomRingStarts: e.target.checked,
+                        })
+                      }
+                      className="size-4 rounded accent-amber-400"
+                    />
+                    <span className="text-xs text-muted-foreground">
+                      Randomize ring starts instead of spiralling
                     </span>
                   </label>
 
@@ -757,6 +860,15 @@ export function PlotterDialog({
           >
             <Printer className="w-4 h-4" />
             Plot&hellip;
+          </button>
+          <button
+            onClick={() => void handleExportMat()}
+            disabled={!canExport || building}
+            title="The sheet's outline minus the outline of every painted trixel, as one compound path — lines up with the plot"
+            className="flex items-center gap-2 px-3 py-2 rounded-md border border-white/10 hover:bg-accent disabled:opacity-40 text-sm"
+          >
+            <Frame className="w-4 h-4" />
+            Export mat
           </button>
           <button
             onClick={handleExport}

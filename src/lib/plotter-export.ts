@@ -3,7 +3,11 @@ import { rotatePoint } from "@/lib/crop";
 import { layerKind, type Layer } from "@/hooks/use-history";
 import { hexWedgeIndex, triToHex } from "@/lib/hex-flower";
 import { oklabLightness } from "@/lib/tri-pattern";
-import { applyPreviewView, FIT_VIEW, type PreviewView } from "@/lib/preview-view";
+import {
+  applyPreviewView,
+  FIT_VIEW,
+  type PreviewView,
+} from "@/lib/preview-view";
 import { decodeColor, resolveColor } from "@/lib/constants";
 import {
   DIR_BIT,
@@ -25,6 +29,8 @@ import { WEDGE_DIR } from "@/lib/hatchify";
 import { fmt } from "@/lib/svg-export";
 import {
   H,
+  getTriVertices,
+  triCenter,
   triEdgeNeighbors,
   triToString,
   worldToTri,
@@ -32,13 +38,28 @@ import {
 } from "@/lib/grid-math";
 import { ROUND_RADIUS_AT_FULL } from "@/lib/round-corners";
 import { layersRoundFraction } from "@/lib/hatch-render";
-import { loadClipper, type ClipperApi, type PlotPoly } from "@/lib/clipper-offset";
+import {
+  loadClipper,
+  type ClipperApi,
+  type PlotPoly,
+} from "@/lib/clipper-offset";
+import { spiralRings } from "@/lib/plot-spiral";
+import {
+  RD_CELLS_PER_SPACING,
+  RD_GROW_SPACINGS,
+  reactionDiffusionLines,
+  type RdPiece,
+} from "@/lib/reaction-diffusion";
 import {
   boundaryStrokes,
   colorBorderStrokes,
   closeRing,
   contourFill,
+  pointInRing,
   regionPolys,
+  regionShapes,
+  splitConvexShapes,
+  trimAlongBoundary,
   type PlotRegion,
 } from "@/lib/plot-geometry";
 import {
@@ -118,20 +139,24 @@ export const MIN_PAGE_IN = 1;
 export const MAX_PAGE_IN = 60;
 export const MAX_MARGIN_IN = 4;
 
-export const PAGE_SIZES: { id: PageSizeId; label: string; w: number; h: number }[] =
-  [
-    { id: "fit", label: "Fit artwork", w: 0, h: 0 },
-    { id: "a5", label: "A5", w: 5.83, h: 8.27 },
-    { id: "a4", label: "A4", w: 8.27, h: 11.69 },
-    { id: "a3", label: "A3", w: 11.69, h: 16.54 },
-    { id: "a2", label: "A2", w: 16.54, h: 23.39 },
-    { id: "4.5x6.5", label: "4.5 × 6.5", w: 4.5, h: 6.5 },
-    { id: "5x7", label: "5 × 7", w: 5, h: 7 },
-    { id: "letter", label: "US Letter", w: 8.5, h: 11 },
-    { id: "legal", label: "US Legal", w: 8.5, h: 14 },
-    { id: "tabloid", label: "US Tabloid", w: 11, h: 17 },
-    { id: "custom", label: "Custom", w: 0, h: 0 },
-  ];
+export const PAGE_SIZES: {
+  id: PageSizeId;
+  label: string;
+  w: number;
+  h: number;
+}[] = [
+  { id: "fit", label: "Fit artwork", w: 0, h: 0 },
+  { id: "a5", label: "A5", w: 5.83, h: 8.27 },
+  { id: "a4", label: "A4", w: 8.27, h: 11.69 },
+  { id: "a3", label: "A3", w: 11.69, h: 16.54 },
+  { id: "a2", label: "A2", w: 16.54, h: 23.39 },
+  { id: "4.5x6.5", label: "4.5 × 6.5", w: 4.5, h: 6.5 },
+  { id: "5x7", label: "5 × 7", w: 5, h: 7 },
+  { id: "letter", label: "US Letter", w: 8.5, h: 11 },
+  { id: "legal", label: "US Legal", w: 8.5, h: 14 },
+  { id: "tabloid", label: "US Tabloid", w: 11, h: 17 },
+  { id: "custom", label: "Custom", w: 0, h: 0 },
+];
 
 /**
  * How a tone is laid down.
@@ -141,6 +166,13 @@ export const PAGE_SIZES: { id: PageSizeId; label: string; w: number; h: number }
  * region with concentric insets of its own boundary, which is the fill that
  * follows a rounded silhouette rather than fighting it — and the only one that
  * can be drawn without a hex lattice to take a direction from.
+ *
+ * `reaction` grows a Gray-Scott labyrinth in each shape and draws the edges of
+ * its stripes (`reaction-diffusion.ts`). Its stripes settle at a fixed spacing
+ * in grid cells, so each shape's grid is scaled from its rung's hatch spacing
+ * and the ladder carries over like the contour's. Like the contour it needs
+ * no lattice. Unlike it, it fills any shape, notches and holes included,
+ * because nothing is inset: the pattern grows inside walls.
  *
  * `drawn` is not a tone at all: it plots the **hatch layers as authored**, so
  * the line work is whatever was drawn on screen rather than anything derived
@@ -153,7 +185,7 @@ export const PAGE_SIZES: { id: PageSizeId; label: string; w: number; h: number }
  * (`hatchInsetMm`, `linkHatchEnds`) are all inert here: density and weight come
  * from each mark, and there are no regions to erode.
  */
-export type FillStyle = "hatch" | "contour" | "drawn";
+export type FillStyle = "hatch" | "contour" | "reaction" | "drawn";
 
 export interface PlotterSettings {
   pen: PenMode;
@@ -177,14 +209,26 @@ export interface PlotterSettings {
    *  boundary an outline is already drawing, so the two bleed together; this
    *  buys a gap. Physical, hence millimetres like the nib rather than world
    *  units that would change size with the sheet. `0` disables it and means the
-   *  original geometry exactly. Contour fills ignore it — their rings are closed
-   *  loops one spacing in, with no ends to blot. */
+   *  original geometry exactly. Reaction fills use it the same way, since
+   *  their stripes end on the walls too. Contour fills ignore it — their rings
+   *  are closed loops one spacing in, with no ends to blot. */
   hatchInsetMm: number;
   /** Chain adjacent hatch lines into one pen-down, connecting them at
    *  alternating ends — a boustrophedon. Trades a little ink for a lot of pen
    *  travel. Unlike `orderForTravel` this **does** change what is drawn: a
    *  connector is a stroke. Hatch only; a contour ring is already one stroke. */
   linkHatchEnds: boolean;
+  /** What becomes of the closed rings linking makes, where a shape's hatch
+   *  lines weld end to end all the way round (a hexagon's six wedges).
+   *  Off: nested rings spiral into one seamless stroke (`spiralRings`).
+   *  On: they stay true rings, exactly parallel to the edges as hatch is,
+   *  each starting at its own pseudo-random point so their blots scatter
+   *  instead of lining up. Hatch only; inert unless linking is on. */
+  randomRingStarts: boolean;
+  /** Reaction fill only: mixed into every shape's seeds, so each value grows
+   *  a different pattern. The dialog's reseed button bumps it. Saved with the
+   *  other settings, so a pattern worth plotting stays put. */
+  reactionSeed: number;
   /** Colour output: each hatch stroke is drawn in the palette colour of the
    *  artwork it fills (the mark's own colour under `drawn`), and each colour
    *  goes in its own layer so it can be plotted with its own pen. Outlines stay
@@ -226,6 +270,8 @@ export const DEFAULT_PLOTTER: PlotterSettings = {
   strokeWidthMm: 0.5,
   hatchInsetMm: 0,
   linkHatchEnds: false,
+  randomRingStarts: false,
+  reactionSeed: 0,
   colorHatch: false,
   pageSize: "letter",
   customWidthIn: 8,
@@ -277,6 +323,10 @@ export interface PlotterPlot {
    *  Strokes are already offset so the page starts at (0, 0). */
   width: number;
   height: number;
+  /** The offset that was taken off: the rotated artwork's min corner, in
+   *  world units. Geometry built outside the plot (`plotterMatWindow`) takes
+   *  the same rotation and this offset to land in register with it. */
+  origin: [number, number];
   ink: string;
   paper: string;
 }
@@ -393,7 +443,11 @@ export function plotterTones(
       out.set(hex, 0);
       continue;
     }
-    const j = clamp(Math.round(a * (hatched.length - 1)), 0, hatched.length - 1);
+    const j = clamp(
+      Math.round(a * (hatched.length - 1)),
+      0,
+      hatched.length - 1,
+    );
     out.set(hex, hatched[j]);
   }
 
@@ -612,7 +666,13 @@ function drawnHatchGeometry(marks: Record<string, string>): {
   for (const g of groupHatchMarks(marks).groups) {
     if (g.kind === "arc") {
       for (const t of g.tris) {
-        for (const seg of arcSegmentsInTri(g.dir, g.density, t.q, t.r, t.type)) {
+        for (const seg of arcSegmentsInTri(
+          g.dir,
+          g.density,
+          t.q,
+          t.r,
+          t.type,
+        )) {
           // The outermost radii bulge past the opposite edge; clipping each
           // flattened piece trims them exactly as it trims an over-long line.
           const clipped = clipSegmentToTriangle(seg, t.q, t.r, t.type);
@@ -694,7 +754,10 @@ function rotateClosed(
  */
 const MAX_TRAVEL_N = 8000;
 
-function orderForTravel(strokes: PlotterStroke[]): PlotterStroke[] {
+function orderForTravel(
+  strokes: PlotterStroke[],
+  keepSeams = false,
+): PlotterStroke[] {
   if (strokes.length > MAX_TRAVEL_N) return strokes;
   const used = new Array(strokes.length).fill(false);
   const out: PlotterStroke[] = [];
@@ -727,7 +790,9 @@ function orderForTravel(strokes: PlotterStroke[]): PlotterStroke[] {
     used[best] = true;
     const chosen = strokes[best].pts;
     const pts = isClosed(chosen)
-      ? rotateClosed(chosen, cx, cy)
+      ? keepSeams
+        ? chosen
+        : rotateClosed(chosen, cx, cy)
       : bestFlip
         ? [...chosen].reverse()
         : chosen;
@@ -907,7 +972,14 @@ function hatchBuckets(
   radius: number,
   gridDivisions: number,
   api: ClipperApi,
-): { buckets: HatchBucket[]; toneOf: ToneMap; toneByRegion: Map<number, ToneMap> } {
+  /** Only these cells hatch — how a contour plot hatches just the shapes a
+   *  contour cannot fill. All of them when absent. */
+  keep?: (cell: HatchCell) => boolean,
+): {
+  buckets: HatchBucket[];
+  toneOf: ToneMap;
+  toneByRegion: Map<number, ToneMap>;
+} {
   const regionOf = new Map<string, number>();
   regions.forEach((r, i) => regionOf.set(r.fill, i));
   const resolved = new Map<string, number | undefined>();
@@ -931,9 +1003,12 @@ function hatchBuckets(
       cells.push({ tri: t, dir: g.dir, density: g.density, region });
     }
   }
-  cells.push(
-    ...fringeCells(fills, indexFor, densities, radius, gridDivisions),
-  );
+  cells.push(...fringeCells(fills, indexFor, densities, radius, gridDivisions));
+  if (keep) {
+    const kept = cells.filter(keep);
+    cells.length = 0;
+    cells.push(...kept);
+  }
 
   const toneOf: ToneMap = new Set();
   // The same, one colour at a time, for colour output: there a connector may
@@ -957,7 +1032,8 @@ function hatchBuckets(
     const fk = `${cell.dir}|${cell.density}`;
     const family = families.get(fk);
     if (family) family.cells.push(cell);
-    else families.set(fk, { dir: cell.dir, density: cell.density, cells: [cell] });
+    else
+      families.set(fk, { dir: cell.dir, density: cell.density, cells: [cell] });
   }
 
   /** Triangle-clipped lines, bucketed by the region and family they belong to.
@@ -1003,7 +1079,7 @@ function hatchBuckets(
     //
     // Exact, not a widened tolerance: every line here was generated at `n·step`
     // by `hatchLinesInBox(…, "grid")`, and `step` is at least `H/MAX_DENSITY`
-    // ≈ 2.7 world units, so the snap is unambiguous by three orders of
+    // ≈ 2.2 world units, so the snap is unambiguous by three orders of
     // magnitude.
     const step = hatchStep(dir, density);
     const clipped: RawSeg[] = [];
@@ -1046,15 +1122,13 @@ const segPoly = (seg: RawSeg): PlotPoly => {
  */
 const LINK_MAX_SPACINGS = 2;
 
-
-
 /**
  * How close two hatch line ends must be to count as already joined, world
  * units.
  *
  * Well above Clipper's `1/CLIPPER_SCALE` quantum and the arithmetic that
  * rebuilds an endpoint from its snapped `(u, t)`, and two orders of magnitude
- * below the tightest line spacing (`H/MAX_DENSITY` ≈ 2.7), so it can neither
+ * below the tightest line spacing (`H/MAX_DENSITY` ≈ 2.2), so it can neither
  * miss a real junction nor invent one between neighbouring lines.
  */
 const WELD_TOL = 0.05;
@@ -1175,10 +1249,7 @@ function connectorInTone(
  * `joinRuns` has already merged the two into one run, because the hatch was
  * clipped to the tone's outline rather than to each colour's.
  */
-function linkHatchRuns(
-  buckets: HatchBucket[],
-  toneOf: ToneMap,
-): PlotPoly[] {
+function linkHatchRuns(buckets: HatchBucket[], toneOf: ToneMap): PlotPoly[] {
   const out: PlotPoly[] = [];
 
   // A tone at a time, across **all** its line families: a natural junction is
@@ -1295,7 +1366,7 @@ function linkHatchRuns(
     for (const group of welded.values()) {
       if (group.length !== 2) continue;
       const [a, b] = group;
-      if ((a >> 1) === (b >> 1)) continue; // a run meeting itself
+      if (a >> 1 === b >> 1) continue; // a run meeting itself
       join(a >> 1, a & 1, b >> 1, b & 1);
     }
 
@@ -1354,7 +1425,11 @@ function linkHatchRuns(
           // this run starts a chain and either will do — `line & 1` so that an
           // untouched band turns on alternating sides, which is the shape the
           // walk produces everywhere else.
-          const e = open(i, line & 1) ? line & 1 : open(i, 1 - (line & 1)) ? 1 - (line & 1) : -1;
+          const e = open(i, line & 1)
+            ? line & 1
+            : open(i, 1 - (line & 1))
+              ? 1 - (line & 1)
+              : -1;
           if (e < 0) continue;
 
           // Which run above is this one's continuation: the one it shares the
@@ -1368,7 +1443,8 @@ function linkHatchRuns(
           for (const j of next) {
             if (spoken.has(j) || !open(j, e)) continue;
             const overlap =
-              Math.min(runs[i].t1, runs[j].t1) - Math.max(runs[i].t0, runs[j].t0);
+              Math.min(runs[i].t1, runs[j].t1) -
+              Math.max(runs[i].t0, runs[j].t0);
             if (overlap > bestOverlap) {
               bestOverlap = overlap;
               best = j;
@@ -1393,7 +1469,8 @@ function linkHatchRuns(
         const last = pts[pts.length - 1];
         // A free join is two names for one point; emitting both would leave a
         // zero-length segment in the file.
-        if (last && Math.hypot(last[0] - p[0], last[1] - p[1]) <= WELD_TOL) return;
+        if (last && Math.hypot(last[0] - p[0], last[1] - p[1]) <= WELD_TOL)
+          return;
         pts.push(p);
       };
       let i = start;
@@ -1547,7 +1624,10 @@ export async function buildPlotterPlot(
         return h && decodeColor(h.color) ? resolveColor(h.color) : null;
       })) {
         const geo = drawnHatchGeometry(subset);
-        hatchSets.set(color, [...joinRuns(geo.straight).map(segPoly), ...geo.arcs]);
+        hatchSets.set(color, [
+          ...joinRuns(geo.straight).map(segPoly),
+          ...geo.arcs,
+        ]);
       }
     }
 
@@ -1595,7 +1675,10 @@ export async function buildPlotterPlot(
       for (const [color, subset] of splitBy(marks, (_v, key) =>
         decodeColor(fills[key] ?? "") ? resolveColor(fills[key]) : null,
       )) {
-        hatchSets.set(color, joinRuns(rawSegments(subset), joinedOutline).map(segPoly));
+        hatchSets.set(
+          color,
+          joinRuns(rawSegments(subset), joinedOutline).map(segPoly),
+        );
       }
     }
 
@@ -1605,6 +1688,16 @@ export async function buildPlotterPlot(
   } else {
     const api = await loadClipper();
     const regions = regionPolys(fills, radius);
+    // The closed rings linking welds — within `WELD_TOL`, so they only nearly
+    // close — spiralled, or kept with scattered starts. See `randomRingStarts`.
+    // Their outer ring sits a whole step in from the boundary, like a contour
+    // fill's (measured: median exactly 1), so the spiral starts on it.
+    const linkedRings = (polys: PlotPoly[]) =>
+      spiralRings(polys, {
+        outerReach: 1,
+        closeTol: WELD_TOL,
+        rings: s.randomRingStarts ? "random" : "spiral",
+      });
     // A region's rings *are* its boundaries — an edge interior to one colour
     // never appears in one — so this is the same edge set `outlineSegments`
     // produces, with the shared boundaries drawn once instead of twice.
@@ -1622,23 +1715,147 @@ export async function buildPlotterPlot(
 
     if (s.fillStyle === "contour") {
       hatchPolys = [];
+      /** Per region, the shapes a contour cannot fill, rings and holes. */
+      const concaveShapes = new Map<number, PlotPoly[]>();
       regions.forEach((region, i) => {
         const density = densities[i];
         // Density 0 is the `blankLightest` rung: outlines only, no fill.
         if (density <= 0) return;
+        // Convex shapes only: a shape with a notch or a hole is hatched
+        // below. See `splitConvexShapes`.
+        const { convex, concave } = splitConvexShapes(region.rings);
+        if (concave.length > 0) concaveShapes.set(i, concave);
+        if (convex.length === 0) return;
         // `H / density` is the perpendicular spacing the hatch would have used
         // at this rung — the same for all three families — so a contour lays
         // down the same ink per unit area and the tone ladder carries over.
-        for (const ring of contourFill(region.rings, H / density, api)) {
-          hatchPolys.push(closeRing(ring));
-          if (colored) {
-            hatchSets ??= new Map();
-            const set = hatchSets.get(region.fill);
-            if (set) set.push(closeRing(ring));
-            else hatchSets.set(region.fill, [closeRing(ring)]);
-          }
+        // One region's rings at a time: they only nest within their own
+        // region, and a spiral needs them nested. A whole step of outer
+        // reach: the first ring sits that far in, so the spiral starts on the
+        // boundary and leaves no wedge.
+        const rings = spiralRings(
+          contourFill(convex, H / density, api).map(closeRing),
+          { outerReach: 1 },
+        );
+        hatchPolys.push(...rings);
+        if (colored) {
+          hatchSets ??= new Map();
+          const set = hatchSets.get(region.fill);
+          if (set) set.push(...rings);
+          else hatchSets.set(region.fill, rings);
         }
       });
+
+      // The rest is hatched exactly as the hatch style would hatch it, cell
+      // by cell, for the cells inside a concave shape. A cell is in when its
+      // centre or a point near any of its corners is: a rounded region's
+      // fringe cells — the only ones outside its own trixels — sit at its
+      // inward corners, so they belong to a concave shape, though their
+      // centre can fall just outside the rounded ring.
+      if (concaveShapes.size > 0) {
+        const inShape = (pt: [number, number], shapes: PlotPoly[]) => {
+          let inside = false;
+          for (const ring of shapes)
+            if (pointInRing(pt, ring)) inside = !inside;
+          return inside;
+        };
+        const { buckets, toneOf, toneByRegion } = hatchBuckets(
+          plotterMarks(layers, gridDivisions, s),
+          fills,
+          regions,
+          densities,
+          radius,
+          gridDivisions,
+          api,
+          (cell) => {
+            const shapes = concaveShapes.get(cell.region);
+            if (!shapes) return false;
+            const { q, r, type } = cell.tri;
+            const c = triCenter(q, r, type);
+            if (inShape([c.x, c.y], shapes)) return true;
+            return getTriVertices(q, r, type).some((v) =>
+              inShape(
+                [v.x + 0.1 * (c.x - v.x), v.y + 0.1 * (c.y - v.y)],
+                shapes,
+              ),
+            );
+          },
+        );
+        rawCount += buckets.reduce((n, b) => n + b.segs.length, 0);
+        const hatchOf = (own: HatchBucket[], tone: ToneMap) =>
+          s.linkHatchEnds
+            ? linkedRings(linkHatchRuns(own, tone))
+            : joinRuns(own.flatMap((b) => b.segs)).map(segPoly);
+        hatchPolys.push(...hatchOf(buckets, toneOf));
+        if (colored) {
+          hatchSets ??= new Map();
+          const byRegion = new Map<number, HatchBucket[]>();
+          for (const b of buckets) {
+            const list = byRegion.get(b.region);
+            if (list) list.push(b);
+            else byRegion.set(b.region, [b]);
+          }
+          for (const [region, own] of byRegion) {
+            const lines = hatchOf(own, toneByRegion.get(region) ?? new Set());
+            const set = hatchSets.get(regions[region].fill);
+            if (set) set.push(...lines);
+            else hatchSets.set(regions[region].fill, lines);
+          }
+        }
+      }
+      rawCount += hatchPolys.length;
+    } else if (s.fillStyle === "reaction") {
+      // The edge gap applies as it does to the hatch, by eroding the region:
+      // the stripes end on the walls, and a pen dwells at an end.
+      const inset =
+        s.hatchInsetMm > 0
+          ? s.hatchInsetMm * worldPerMm(outlinePolys, gridRotation, s)
+          : 0;
+      const pieces: RdPiece[] = [];
+      regions.forEach((region, i) => {
+        const density = densities[i];
+        // Density 0 is the `blankLightest` rung: outlines only, no fill.
+        if (density <= 0) return;
+        const rings =
+          inset > 0 ? api.offset(region.rings, -inset) : region.rings;
+        // `H / density` is the rung's hatch spacing.
+        const spacing = H / density;
+        // Each shape is grown on its own, so a region's separate islands do
+        // not share a pattern across the gap between them. It grows in the
+        // shape enlarged by `RD_GROW_SPACINGS` and is trimmed back to it.
+        for (const shape of regionShapes(rings)) {
+          pieces.push({
+            rings: shape,
+            domain: api.offset(shape, RD_GROW_SPACINGS * spacing),
+            // The pattern settles with its lines this many cells apart.
+            cell: spacing / RD_CELLS_PER_SPACING,
+            key: i,
+          });
+        }
+      });
+      const grown = await reactionDiffusionLines(pieces, {
+        seed: s.reactionSeed,
+      });
+      // Trimmed per piece, to that piece's own outline.
+      const byPiece = new Map<number, PlotPoly[]>();
+      for (const l of grown) {
+        const list = byPiece.get(l.piece);
+        if (list) list.push(l.pts);
+        else byPiece.set(l.piece, [l.pts]);
+      }
+      hatchPolys = [];
+      for (const [k, paths] of byPiece) {
+        // Joined along the outline rather than cut: a cut is a pen lift.
+        const trimmed = trimAlongBoundary(paths, pieces[k].rings);
+        hatchPolys.push(...trimmed);
+        if (colored) {
+          hatchSets ??= new Map();
+          const fill = regions[pieces[k].key].fill;
+          const set = hatchSets.get(fill);
+          if (set) set.push(...trimmed);
+          else hatchSets.set(fill, trimmed);
+        }
+      }
       rawCount += hatchPolys.length;
     } else {
       // Holding the hatch clear of the outline is an **erosion of the region**,
@@ -1660,9 +1877,10 @@ export async function buildPlotterPlot(
       // runs along a line the outline layer is drawing anyway. What used to
       // stand in the way was `connectorInTone` having to name the trixel under
       // a sample sitting exactly on a lattice edge; it asks both sides now.
-      const inset = s.hatchInsetMm > 0
-        ? s.hatchInsetMm * worldPerMm(outlinePolys, gridRotation, s)
-        : 0;
+      const inset =
+        s.hatchInsetMm > 0
+          ? s.hatchInsetMm * worldPerMm(outlinePolys, gridRotation, s)
+          : 0;
       const hatchRegions =
         inset > 0
           ? regions.map((r) => ({ ...r, rings: api.offset(r.rings, -inset) }))
@@ -1680,8 +1898,10 @@ export async function buildPlotterPlot(
       );
       rawCount += buckets.reduce((n, b) => n + b.segs.length, 0);
 
+      // Linking welds a hexagon's six wedges into closed rings, nested one in
+      // the next: `spiralRings` makes each stack one seamless stroke.
       hatchPolys = s.linkHatchEnds
-        ? linkHatchRuns(buckets, toneOf)
+        ? linkedRings(linkHatchRuns(buckets, toneOf))
         : joinRuns(buckets.flatMap((b) => b.segs)).map(segPoly);
       if (colored) {
         // A region is one resolved colour, so a bucket already knows its pen.
@@ -1696,7 +1916,9 @@ export async function buildPlotterPlot(
           hatchSets.set(
             regions[region].fill,
             s.linkHatchEnds
-              ? linkHatchRuns(own, toneByRegion.get(region) ?? new Set())
+              ? linkedRings(
+                  linkHatchRuns(own, toneByRegion.get(region) ?? new Set()),
+                )
               : joinRuns(own.flatMap((b) => b.segs)).map(segPoly),
           );
         }
@@ -1708,7 +1930,7 @@ export async function buildPlotterPlot(
   const rotOutline = rotate(outlinePolys, gridRotation);
   const { minX, minY, maxX, maxY } = boundsOf([...rotHatch, ...rotOutline]);
 
-  const place = (polys: PlotPoly[]): PlotterStroke[] => {
+  const place = (polys: PlotPoly[], keepSeams = false): PlotterStroke[] => {
     const out: PlotterStroke[] = polys.map((poly) => ({
       pts: poly.map(([x, y]) => [x - minX, y - minY] as [number, number]),
     }));
@@ -1716,7 +1938,12 @@ export async function buildPlotterPlot(
     // interleaving them would only add travel. Unconditional — it cannot change
     // what is drawn, only how long the pen spends in the air, so there is
     // nothing to opt out of.
-    return orderForTravel(out);
+    //
+    // **Fill rings keep their seams.** Re-cutting each closed ring to start
+    // at the vertex nearest the pen starts nested rings at the same corner,
+    // and their blots line up into a ray. `spiralRings` staggers the starts
+    // of the rings it cannot spiral; ordering must leave them be.
+    return orderForTravel(out, keepSeams);
   };
 
   // Colour output draws no outline layer. Every boundary is drawn instead in
@@ -1736,15 +1963,25 @@ export async function buildPlotterPlot(
   // Lightest first: the order inks are normally laid down in, so a dark pen
   // never drags through a light one still wet.
   const hatchGroups: PlotterHatchGroup[] = colored
-    ? [...new Set([...(hatchSets?.keys() ?? []), ...(borderSets?.keys() ?? [])])]
-        .sort((a, b) => oklabLightness(b) - oklabLightness(a) || (a < b ? -1 : 1))
+    ? [
+        ...new Set([
+          ...(hatchSets?.keys() ?? []),
+          ...(borderSets?.keys() ?? []),
+        ]),
+      ]
+        .sort(
+          (a, b) => oklabLightness(b) - oklabLightness(a) || (a < b ? -1 : 1),
+        )
         .map((color) => ({
           color,
-          strokes: place(rotate(hatchSets?.get(color) ?? [], gridRotation)),
+          strokes: place(
+            rotate(hatchSets?.get(color) ?? [], gridRotation),
+            true,
+          ),
           borders: place(rotate(borderSets?.get(color) ?? [], gridRotation)),
         }))
         .filter((g) => g.strokes.length > 0 || g.borders.length > 0)
-    : [{ color: ink, strokes: place(rotHatch), borders: [] }];
+    : [{ color: ink, strokes: place(rotHatch, true), borders: [] }];
   const hatch = hatchGroups.flatMap((g) => g.strokes);
   const outlines = colored ? [] : place(rotOutline);
 
@@ -1779,6 +2016,7 @@ export async function buildPlotterPlot(
     rawSegments: rawCount,
     width: maxX - minX,
     height: maxY - minY,
+    origin: [minX, minY],
     ink,
     paper,
   };
@@ -1786,7 +2024,10 @@ export async function buildPlotterPlot(
 
 /** Every pen-down run, in plot order. */
 export function allStrokes(plot: PlotterPlot): PlotterStroke[] {
-  return [...plot.hatchGroups.flatMap((g) => [...g.strokes, ...g.borders]), ...plot.outlines];
+  return [
+    ...plot.hatchGroups.flatMap((g) => [...g.strokes, ...g.borders]),
+    ...plot.outlines,
+  ];
 }
 
 /** Colour output's border strokes, all colours. */
@@ -1992,9 +2233,10 @@ export function plotterSVG(
   // inches per world unit would lose 7% of the drawing's size to it. Path
   // coordinates keep using `fmt`, where a thousandth of a world unit is 20 nm on
   // the page.
-  const place = layout.scale > 0
-    ? ` transform="translate(${fmtHi(layout.offsetX)},${fmtHi(layout.offsetY)}) scale(${fmtHi(layout.scale)})"`
-    : "";
+  const place =
+    layout.scale > 0
+      ? ` transform="translate(${fmtHi(layout.offsetX)},${fmtHi(layout.offsetY)}) scale(${fmtHi(layout.scale)})"`
+      : "";
   const penAttrs =
     ` fill="none" stroke="${plot.ink}"` +
     ` stroke-width="${fmtHi(layout.scale > 0 ? nib / layout.scale : nib)}"` +
@@ -2008,11 +2250,7 @@ export function plotterSVG(
   ) => {
     const body = pathsOf(strokes);
     if (!body) return "";
-    return layer(
-      id,
-      label,
-      `    <g${place}${attrs}>\n${body}\n    </g>`,
-    );
+    return layer(id, label, `    <g${place}${attrs}>\n${body}\n    </g>`);
   };
 
   // Colour output: one layer per pen colour, stroked in that colour, holding
@@ -2020,7 +2258,10 @@ export function plotterSVG(
   // groups — so the plotter software can be sent one colour at a time.
   const hatchLayers = plot.colored
     ? plot.hatchGroups.map((g, i) => {
-        const attrs = penAttrs.replace(` stroke="${plot.ink}"`, ` stroke="${g.color}"`);
+        const attrs = penAttrs.replace(
+          ` stroke="${plot.ink}"`,
+          ` stroke="${g.color}"`,
+        );
         const group = (label: string, strokes: PlotterStroke[]) => {
           const body = pathsOf(strokes);
           return body
@@ -2047,6 +2288,117 @@ export function plotterSVG(
   return `${open}\n${parts.join("\n")}\n</svg>`;
 }
 
+/**
+ * The mat's window: the outline of every occupied trixel, as closed rings in
+ * the plot's own placed coordinates (rotated and offset exactly as the plot's
+ * strokes are, so it registers with them).
+ *
+ * The union of the same regions the plotter's outlines are drawn from —
+ * `regionPolys` over the merged fill stack at the plot's corner radius — so the
+ * window follows the drawn edge, rounded corners included. Rounding per colour
+ * region and then merging is deliberate: rounding the merged silhouette would
+ * round every outer corner where two colours meet, which the artwork keeps
+ * sharp. `NO_PRINT` cells are not occupied: `regionPolys` skips them like
+ * every other consumer, while still letting them pin corners sharp.
+ *
+ * An unpainted pocket inside the artwork comes back as a hole in the union,
+ * so in the mat it is an island of mat inside the window — exactly "sheet minus
+ * occupied".
+ */
+export async function plotterMatWindow(
+  layers: Layer[],
+  gridRotation: number,
+  plot: PlotterPlot,
+): Promise<PlotterStroke[]> {
+  const fills = mergeKind(layers, "fill");
+  const regions = regionPolys(fills, layersRoundFraction(layers));
+  if (regions.length === 0) return [];
+  const api = await loadClipper();
+  const union = api.union(regions.flatMap((r) => r.rings));
+  const [ox, oy] = plot.origin;
+  return rotate(union, gridRotation).map((ring) => ({
+    pts: ring.map(([x, y]) => [x - ox, y - oy] as [number, number]),
+  }));
+}
+
+/** Twice the signed area of a ring (shoelace); the sign is its winding. */
+function signedArea2(pts: [number, number][]): number {
+  let a = 0;
+  for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+    a += (pts[j][0] - pts[i][0]) * (pts[j][1] + pts[i][1]);
+  }
+  return a;
+}
+
+/**
+ * The mat as a file: the sheet's outline minus the outline of every occupied
+ * trixel, as **one compound path** — the page rectangle and the window rings
+ * (`plotterMatWindow`) as sub-paths of a single `<path>`.
+ *
+ * Same document as `plotterSVG` — the page in inches, the same size — so the
+ * mat and the plot lie on top of each other. Unlike there, the window's points
+ * are written in page inches rather than under a transform: the rectangle is
+ * the page itself, and one path cannot carry two coordinate systems.
+ *
+ * Wound for **either fill rule**. `fill-rule="evenodd"` is set, but cutter and
+ * plotter software does not all honour it, so the window's outer rings also
+ * wind against the rectangle and its holes with it: under non-zero the mat is
+ * then the rectangle minus the window plus the islands, the same shape.
+ */
+export function plotterMatSVG(
+  windowRings: PlotterStroke[],
+  layout: PlotterLayout,
+  strokeWidthMm: number,
+  ink: string,
+): string {
+  const W = layout.pageW;
+  const H = layout.pageH;
+  const toPage = ([x, y]: [number, number]): [number, number] => [
+    layout.offsetX + x * layout.scale,
+    layout.offsetY + y * layout.scale,
+  ];
+  // Rings without a repeated closing point; `Z` closes them.
+  const rings = windowRings.map((st) => {
+    const pts = st.pts.map(toPage);
+    const [a, b] = [pts[0], pts[pts.length - 1]];
+    return a[0] === b[0] && a[1] === b[1] ? pts.slice(0, -1) : pts;
+  });
+  const rect: [number, number][] = [
+    [0, 0],
+    [W, 0],
+    [W, H],
+    [0, H],
+  ];
+  // Union output winds outer rings one way and holes the other; the largest
+  // ring is an outer one. Flip them all if it winds with the rectangle.
+  const largest = rings.reduce<[number, number][] | null>(
+    (best, r) =>
+      !best || Math.abs(signedArea2(r)) > Math.abs(signedArea2(best))
+        ? r
+        : best,
+    null,
+  );
+  const flip =
+    largest !== null &&
+    Math.sign(signedArea2(largest)) === Math.sign(signedArea2(rect));
+  const n = (v: number) => String(Number(v.toFixed(5)));
+  const sub = (pts: [number, number][]) =>
+    "M" + pts.map(([x, y]) => `${n(x)},${n(y)}`).join(" L") + " Z";
+  const d = [rect, ...rings.map((r) => (flip ? [...r].reverse() : r))]
+    .map(sub)
+    .join(" ");
+
+  const pageW = fmtHi(W);
+  const pageH = fmtHi(H);
+  return (
+    `<svg xmlns="http://www.w3.org/2000/svg" ` +
+    `viewBox="0 0 ${pageW} ${pageH}" width="${pageW}in" height="${pageH}in">\n` +
+    `  <path d="${d}" fill="none" fill-rule="evenodd" stroke="${ink}" ` +
+    `stroke-width="${fmtHi(strokeWidthMm / 25.4)}" stroke-linejoin="round"/>\n` +
+    `</svg>\n`
+  );
+}
+
 /** Clamps a persisted settings blob back into range. */
 export function normalizePlotterSettings(raw: unknown): PlotterSettings {
   const r = (raw ?? {}) as Partial<Record<keyof PlotterSettings, unknown>>;
@@ -2059,7 +2411,9 @@ export function normalizePlotterSettings(raw: unknown): PlotterSettings {
   return {
     pen: r.pen === "white-on-black" ? "white-on-black" : "black-on-white",
     fillStyle:
-      r.fillStyle === "contour" || r.fillStyle === "drawn"
+      r.fillStyle === "contour" ||
+      r.fillStyle === "reaction" ||
+      r.fillStyle === "drawn"
         ? r.fillStyle
         : "hatch",
     minDensity,
@@ -2086,6 +2440,14 @@ export function normalizePlotterSettings(raw: unknown): PlotterSettings {
       typeof r.linkHatchEnds === "boolean"
         ? r.linkHatchEnds
         : DEFAULT_PLOTTER.linkHatchEnds,
+    randomRingStarts:
+      typeof r.randomRingStarts === "boolean"
+        ? r.randomRingStarts
+        : DEFAULT_PLOTTER.randomRingStarts,
+    reactionSeed:
+      typeof r.reactionSeed === "number" && Number.isInteger(r.reactionSeed)
+        ? r.reactionSeed
+        : DEFAULT_PLOTTER.reactionSeed,
     colorHatch:
       typeof r.colorHatch === "boolean"
         ? r.colorHatch

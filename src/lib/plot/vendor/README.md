@@ -108,3 +108,61 @@ where the divergence list above was made. It applies here as is: re-sync from
 watertight, or from nib upstream with that list reapplied. Imports keep their
 `.ts` extensions (`allowImportingTsExtensions` in `tsconfig.json`) and the
 directory is excluded from ESLint, so that the files stay byte-identical.
+
+**Trixelart divergences**, each marked `DIVERGENCE (trixelart)` in the code.
+All six have since been ported to watertight-svg, as its items 11–16 (marked
+`DIVERGENCE FROM UPSTREAM` there), so the two copies match again apart from
+that marker. They are proposed upstream as jheuer/nib#1 (reply stream: 4, 5),
+#2 (step lattice: 2), #3 (homing: 1, 3) and #4 (pen lift: 6); if those merge, a re-sync from
+upstream drops them from this list. Until then, reapply them if the vendored
+copy is ever refreshed from nib:
+
+1. **`ebb.ts`: settle before the return home.** After a pass's final pen-up it
+   waits `pen_delay_up` plus 500 ms (`FINAL_LIFT_SETTLE_MS`). Without it the arm
+   left while the pen was still rising.
+
+2. **`ebb.ts`: every target snapped to the step lattice** (`snapToSteps`, in
+   `runMoves`, `plotLiveStroke` and `moveTo`). Upstream converted each move to
+   whole steps on its own and kept the exact millimetres as the position, so
+   every move lost up to half a step per axis. Over one colour pass of a
+   letter-size plot the arm ended 0.25 mm from where it was tracked, mostly in
+   one direction. The return home went back by the tracked position, so each
+   pass started further off: 0.25, 0.48 and 0.50 mm after three passes of
+   pinwheel. Colours did not register.
+
+3. **`ebb.ts`: return to the origin by the firmware's step count**
+   (`returnToOrigin`: QS, then an accelerated LM back). Used by `home()` and by
+   `homeMachine()`. It is exact even after a Stop, and it moves at pen-up speed
+   instead of HM's fixed crawl. HM goes to the same place, the step-counter
+   zero where the motors were enabled, and is now only the fallback.
+   `homeMachine` takes an optional profile so it can plan the LM move before
+   any plot has run.
+
+4. **`ebb-protocol.ts`: QS consumes its own trailing `OK`, and QM recovers from
+   a stray `OK` by reading the next line instead of sending a second QM.** The
+   transport queues every line, so upstream's "sleep 200 ms to drain" drained
+   nothing. HM took QS's `OK` as its reply, and every command after it read the
+   reply to the one before. The first plot after Home machine then died on
+   `LM rejected: QM,1,1,1,1`.
+
+5. **`ebb-protocol.ts`: `emergencyStop` reads its reply, and `resync()` runs at the
+   start of `homeMachine` and of `runMoves`.** ES answers with two lines, and
+   upstream sent it without reading either. A read that times out also leaves
+   its late reply queued. Either one shifts every later reply by one line. After a
+   Stop, Home machine failed on `QS: expected OK after "QM,0,0,0,0", got
+   "16861,6769"`. `resync` sends `V` (listening first), discards lines up to its
+   reply, which is recognisable, then drains for 60 ms. `V` does not touch motion,
+   so it is safe at any time.
+
+6. **`ebb-protocol.ts`: `SP,1` raises the pen and `SP,0` lowers it.** Upstream
+   had them swapped (EBB docs: `SP,1` → Servo_Min, the `SC,4` pen-up position;
+   `SP,0` → Servo_Max, `SC,5`). Each SP is followed by an S2 to the right
+   raw position, so the pen always ended where it should, which is why plots
+   looked right. But both commands are queued and SP holds the queue for its
+   duration, so every lift kept the pen down 75 ms longer and started rising
+   only as the travel set off (a drag off the end of each stroke, plain on cut
+   marks), every drop started falling only as the stroke did (its start drawn
+   in the air), and the lift at the start and end of a pass dipped a raised
+   pen onto the paper (at the origin, catching the sheet's corner). Upstream's
+   comments blame "an EBB 2.8.1 bug where SP,0 is ignored"; that was this.
+   Confirmed on an AxiDraw. Proposed upstream as jheuer/nib#4.

@@ -30,8 +30,11 @@ import {
   pageCell,
   drawingCell,
   cutMarks,
-  cutMarkPass,
+  withCutMarks,
+  retraceArtwork,
+  retraceStrokes,
   speedToMms,
+  type PlotPass,
 } from "@/lib/plot/plot";
 import {
   Simulator,
@@ -45,6 +48,7 @@ import {
   homeMachine,
   loadRig,
   loadSheetPrefs,
+  MAX_COPIES,
   rigProfile,
   saveRig,
   saveSheetPrefs,
@@ -81,7 +85,6 @@ const doneByJob = new WeakMap<PlotterPlot, Map<string, Set<number>>>();
 
 /** Playback multiples of the *real* plot: 1x runs as long as the estimate. */
 const SIM_SPEEDS = [1, 5, 10, 25, 50, 100];
-const MAX_COPIES = 99;
 
 type StatusKind = "info" | "warning" | "error";
 
@@ -186,7 +189,8 @@ export function PlotMachineView({
     setSheetPrefsState(next);
     saveSheetPrefs(next);
   };
-  const [copies, setCopies] = useState(1);
+  const copies = sheetPrefs.copies;
+  const setCopies = (n: number) => setSheetPrefs({ copies: n });
   const pageTiles = sheetPrefs.tile === "page";
   // The sheet's own margin, set here: the copies' size is fixed, so on this
   // sheet the margin only decides how much room they get — and a quarter inch
@@ -195,13 +199,12 @@ export function PlotMachineView({
   // start at the export's.
   const defaultMargin = (tile: PlotSheetPrefs["tile"]) =>
     tile === "page" ? 0 : +layout.margin.toFixed(2);
-  const [marginIn, setMarginIn] = useState(() =>
-    defaultMargin(sheetPrefs.tile),
-  );
-  const setTile = (tile: PlotSheetPrefs["tile"]) => {
-    setSheetPrefs({ tile });
-    setMarginIn(defaultMargin(tile));
-  };
+  const marginIn =
+    (pageTiles ? sheetPrefs.pageMarginIn : sheetPrefs.drawingMarginIn) ??
+    defaultMargin(sheetPrefs.tile);
+  const setMarginIn = (v: number) =>
+    setSheetPrefs(pageTiles ? { pageMarginIn: v } : { drawingMarginIn: v });
+  const setTile = (tile: PlotSheetPrefs["tile"]) => setSheetPrefs({ tile });
   const gapIn = pageTiles ? sheetPrefs.pageGapIn : sheetPrefs.gapIn;
   const setGapIn = (v: number) =>
     setSheetPrefs(pageTiles ? { pageGapIn: v } : { gapIn: v });
@@ -228,7 +231,13 @@ export function PlotMachineView({
   const paper =
     paperOptions.find((p) => p.id === sheetPrefs.paper) ?? paperOptions[0];
 
-  const art = useMemo(() => plotterArtwork(plot, layout), [plot, layout]);
+  // Back and forth re-orders the strokes, so it is applied to the drawing,
+  // before it is laid out; `drawingCell` is unchanged by it, since a
+  // retraced stroke covers exactly the same points.
+  const art = useMemo(() => {
+    const a = plotterArtwork(plot, layout);
+    return rig.retrace ? retraceArtwork(a) : a;
+  }, [plot, layout, rig.retrace]);
   const cell = useMemo(
     () => (pageTiles ? pageCell(layout) : drawingCell(art)),
     [pageTiles, layout, art],
@@ -284,10 +293,14 @@ export function PlotMachineView({
       return {
         n,
         text: `with no spacing and a margin of ${m.toFixed(2)} in or less`,
-        apply: () => {
-          setGapIn(0);
-          setMarginIn(m);
-        },
+        // One write: two setSheetPrefs calls would each spread the same
+        // stale prefs, and the second would undo the first.
+        apply: () =>
+          setSheetPrefs(
+            pageTiles
+              ? { pageGapIn: 0, pageMarginIn: m }
+              : { gapIn: 0, drawingMarginIn: m },
+          ),
       };
     }
     // Nothing on this paper will do: name the smallest paper that holds the
@@ -333,15 +346,17 @@ export function PlotMachineView({
     () => (sheetPrefs.cutMarks ? cutMarks(sheet, cell, gapIn * 25.4) : []),
     [sheetPrefs.cutMarks, sheet, cell, gapIn],
   );
+  // Back and forth covers the cut marks too: they prime the pen, and should
+  // show what it will lay down.
   const passes = useMemo(() => {
     const placed = placePasses(art, sheet, cell);
-    return marks && marks.length > 0
-      ? [...placed, cutMarkPass(marks, plot.ink)]
-      : placed;
-  }, [art, sheet, cell, marks, plot.ink]);
+    if (!marks) return placed;
+    const m = rig.retrace ? retraceStrokes(marks) : marks;
+    return placed.map((p) => withCutMarks(p, m));
+  }, [art, sheet, cell, marks, rig.retrace]);
 
   // ─── Sequence ──────────────────────────────────────────────────────────────
-  const jobKey = `${sheetPrefs.tile}|${paper.id}|${sheet.placed}|${gapIn}|${marginIn}|${sheet.rotated}|${passes.length}`;
+  const jobKey = `${sheetPrefs.tile}|${paper.id}|${sheet.placed}|${gapIn}|${marginIn}|${sheet.rotated}|${passes.length}|${sheetPrefs.cutMarks}`;
   const [, setDoneTick] = useState(0);
   const done = doneByJob.get(plot)?.get(jobKey) ?? new Set<number>();
   const markDone = (i: number) => {
@@ -357,6 +372,10 @@ export function PlotMachineView({
     setStatus("");
   };
   const nextPass = passes.findIndex((_, i) => !done.has(i));
+  // Mono's two passes share one ink, so they go by what they draw instead.
+  const labelled = passes.some((p) => p.label);
+  const passName = (p: PlotPass) => p.label ?? p.color;
+  const allPlotted = `All ${passes.length} ${labelled ? "passes" : "colors"} plotted.`;
 
   const [running, setRunning] = useState(false);
   const runningRef = useRef(false);
@@ -564,9 +583,7 @@ export function PlotMachineView({
     runningRef.current = true;
     setRunning(true);
     setPlotProgress(0);
-    setStatus(
-      `Plotting ${pass.label ?? pass.color} — ${pass.strokes.length} strokes…`,
-    );
+    setStatus(`Plotting ${passName(pass)} — ${pass.strokes.length} strokes…`);
 
     // Follow-along: the machine owns the timeline. Playback is never play()ed;
     // each leg is anchored by a real pen event and animated at the profile's
@@ -608,7 +625,7 @@ export function PlotMachineView({
         onProgress: (fraction) => {
           setPlotProgress(fraction);
           setStatus(
-            `Plotting ${pass.label ?? pass.color}… ${Math.round(fraction * 100)}%`,
+            `Plotting ${passName(pass)}… ${Math.round(fraction * 100)}%`,
           );
         },
         onPenDown: follow ? (k) => follow.down(k) : undefined,
@@ -626,15 +643,9 @@ export function PlotMachineView({
         markDone(i);
         const n = passes.findIndex((_, j) => !nextDone.has(j));
         if (n >= 0) {
-          setStatus(
-            `${pass.label ?? pass.color} done — the arm is back at the origin.`,
-          );
+          setStatus(`${passName(pass)} done — the arm is back at the origin.`);
         } else {
-          setStatus(
-            passes.length === 1
-              ? "Plot complete."
-              : `All ${passes.length} colors plotted.`,
-          );
+          setStatus(passes.length === 1 ? "Plot complete." : allPlotted);
         }
       }
     } catch (e) {
@@ -674,12 +685,9 @@ export function PlotMachineView({
     });
   const onHome = () =>
     guard(async () => {
-      setStatus("Seeking machine home…");
-      await homeMachine();
-      setStatus(
-        "At machine home. Origin is now the machine corner — re-park before plotting.",
-        "warning",
-      );
+      setStatus("Returning to the origin…");
+      await homeMachine(rigProfile(rig));
+      setStatus("At the origin — ready to plot.");
     });
 
   // Close leaves the session open and the motors energised: de-energising
@@ -694,7 +702,7 @@ export function PlotMachineView({
       : passes.length === 1
         ? "Load the pen, then Plot."
         : passes[nextPass].label
-          ? `Load a pen for the ${passes[nextPass].label.toLowerCase()}, then Plot.`
+          ? `Load the pen for the ${passes[nextPass].label.toLowerCase()}, then Plot.`
           : `Load the ${passes[nextPass].color} pen, then Plot.`;
   const statusMsg = status.msg || (blocker && supported ? blocker : "");
   const statusKind: StatusKind = status.msg
@@ -830,7 +838,13 @@ export function PlotMachineView({
 
           <div className="flex-1 min-h-0 overflow-y-auto divide-y divide-white/10">
             <Section
-              title={passes.length === 1 ? "Pen pass" : "Colors, in plot order"}
+              title={
+                passes.length === 1
+                  ? "Pen pass"
+                  : labelled
+                    ? "Passes, in plot order"
+                    : "Colors, in plot order"
+              }
               aside={
                 done.size > 0 && !running ? (
                   <button
@@ -873,11 +887,15 @@ export function PlotMachineView({
                         style={{ background: p.color }}
                       />
                       <span className="flex-1 min-w-0 text-[11px] leading-tight">
-                        {p.label ? (
-                          <span>{p.label}</span>
-                        ) : (
-                          <span className="font-mono">{p.color}</span>
-                        )}
+                        {p.label && <span>{p.label} </span>}
+                        <span
+                          className={cn(
+                            "font-mono",
+                            p.label && "text-muted-foreground/70",
+                          )}
+                        >
+                          {p.color}
+                        </span>
                         <span className="block text-muted-foreground/70 tabular-nums">
                           {p.strokes.length} strokes ·{" "}
                           {(p.drawMm / 1000).toFixed(1)} m · ~
@@ -914,9 +932,7 @@ export function PlotMachineView({
               )}
               {allDone && !running && (
                 <p className="text-[11px] text-emerald-300/90">
-                  {passes.length === 1
-                    ? "Plotted."
-                    : `All ${passes.length} colors plotted.`}
+                  {passes.length === 1 ? "Plotted." : allPlotted}
                 </p>
               )}
             </Section>
@@ -1072,8 +1088,15 @@ export function PlotMachineView({
                   }
                   className="size-4 rounded accent-amber-400"
                 />
-                Cut marks — plotted last, outside the copies
+                Cut marks — each pen draws them first
               </label>
+              {sheetPrefs.cutMarks && marks && marks.length > 0 && (
+                <p className="text-[11px] leading-snug text-muted-foreground">
+                  Every pen opens on the same marks, off the cards: they prime
+                  the pen, and a pen out of register shows on them before it
+                  touches the drawing.
+                </p>
+              )}
               {sheetPrefs.cutMarks && marks === null && (
                 <p className="text-[11px] leading-snug text-amber-200/90">
                   The copies run to the sheet&apos;s edge — there is no border
@@ -1223,6 +1246,19 @@ export function PlotMachineView({
                     className="size-4 rounded accent-amber-400"
                   />
                   Follow the pen in the preview
+                </label>
+                <label
+                  className="flex items-center gap-2.5 cursor-pointer text-xs"
+                  title="Each stroke runs to its end and retraces back to its start before the pen lifts"
+                >
+                  <input
+                    type="checkbox"
+                    checked={rig.retrace}
+                    disabled={running}
+                    onChange={(e) => setRig({ retrace: e.target.checked })}
+                    className="size-4 rounded accent-amber-400"
+                  />
+                  Draw every line back and forth
                 </label>
               </Section>
             )}

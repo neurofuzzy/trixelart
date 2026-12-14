@@ -28,8 +28,8 @@ export interface RawSeg {
 
 /**
  * Two lines of the same family are the same physical line when their `u` values
- * agree to this. Distinct lines are never closer than `H / MAX_DENSITY` (~5.4
- * world units), so there is a five-order-of-magnitude margin.
+ * agree to this. Distinct lines are never closer than `H / MAX_DENSITY` (~2.2
+ * world units), so there is a four-order-of-magnitude margin.
  */
 export const U_TOL = 1e-4;
 
